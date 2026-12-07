@@ -1,6 +1,6 @@
 <?php
 /**
- * Plugin Name: GitHub Theme & Plugin Auto Deploy
+ * Plugin Name: WP Git Deployer
  * Description: Automatically deploys a WordPress theme and plugin from public or private GitHub repository branches using scheduled checks.
  * Version: 2.0.0
  * Requires at least: 6.0
@@ -8,18 +8,24 @@
  * Author: Site Administrator
  * License: GPLv2 or later
  * License URI: https://www.gnu.org/licenses/gpl-2.0.html
- * Text Domain: github-theme-auto-deploy
+ * Text Domain: wp-git-deployer
  */
 
 defined( 'ABSPATH' ) || exit;
 
-final class GHAD_GitHub_Theme_Auto_Deploy {
+final class WP_Git_Deployer {
 	const VERSION       = '2.0.0';
-	const SETTINGS_KEY  = 'ghad_settings';
-	const STATUS_KEY    = 'ghad_status';
-	const LOCK_KEY      = 'ghad_deploy_lock';
-	const CRON_HOOK     = 'ghad_check_github_theme';
-	const ADMIN_PAGE    = 'ghad-github-theme-auto-deploy';
+	const SETTINGS_KEY  = 'wp_git_deployer_settings';
+	const STATUS_KEY    = 'wp_git_deployer_status';
+	const LOCK_KEY      = 'wp_git_deployer_deploy_lock';
+	const CRON_HOOK     = 'wp_git_deployer_check_github';
+	const ADMIN_PAGE    = 'wp-git-deployer';
+	// Legacy identifiers from the former "GitHub Theme & Plugin Auto Deploy" name.
+	// Kept so existing installs keep their settings, schedule, and tokens after the rename.
+	const LEGACY_SETTINGS_KEY = 'ghad_settings';
+	const LEGACY_STATUS_KEY   = 'ghad_status';
+	const LEGACY_LOCK_KEY     = 'ghad_deploy_lock';
+	const LEGACY_CRON_HOOK    = 'ghad_check_github_theme';
 	const MAX_ZIP_BYTES = 104857600; // 100 MB.
 	const MAX_TREE_BYTES = 262144000; // 250 MB uncompressed.
 	const MAX_TREE_FILES = 20000;
@@ -29,19 +35,36 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		add_action( 'admin_menu', array( __CLASS__, 'add_admin_page' ) );
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_admin_assets' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( __CLASS__, 'add_plugin_action_links' ) );
-		add_action( 'admin_post_ghad_save_settings', array( __CLASS__, 'save_settings' ) );
+		add_action( 'admin_post_wp_git_deployer_save_settings', array( __CLASS__, 'save_settings' ) );
 		add_action( 'init', array( __CLASS__, 'ensure_schedule' ), 20 );
 		add_action( self::CRON_HOOK, array( __CLASS__, 'run_automatic_check' ) );
 	}
 
 	public static function activate() {
+		self::migrate_legacy_options();
 		add_option( self::SETTINGS_KEY, self::default_settings(), '', false );
 		add_option( self::STATUS_KEY, self::default_status(), '', false );
+		wp_clear_scheduled_hook( self::LEGACY_CRON_HOOK );
 	}
 
 	public static function deactivate() {
 		wp_clear_scheduled_hook( self::CRON_HOOK );
+		wp_clear_scheduled_hook( self::LEGACY_CRON_HOOK );
 		delete_option( self::LOCK_KEY );
+		delete_option( self::LEGACY_LOCK_KEY );
+	}
+
+	/**
+	 * Copy settings/status saved under the old plugin name to the new option keys.
+	 */
+	private static function migrate_legacy_options() {
+		foreach ( array( self::SETTINGS_KEY => self::LEGACY_SETTINGS_KEY, self::STATUS_KEY => self::LEGACY_STATUS_KEY ) as $new_key => $legacy_key ) {
+			if ( false === get_option( $new_key, false ) && false !== get_option( $legacy_key, false ) ) {
+				update_option( $new_key, get_option( $legacy_key ), false );
+			}
+		}
+		// The deploy lock is transient; a stale legacy lock must not block the first run.
+		delete_option( self::LEGACY_LOCK_KEY );
 	}
 
 	private static function default_settings() {
@@ -60,6 +83,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 			'plugin_slug'          => '',
 			'plugin_enabled'       => 0,
 			'interval_minutes'     => 5,
+			'interval_seconds'     => 300,
 		);
 	}
 
@@ -82,12 +106,60 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	}
 
 	private static function settings() {
-		$saved = get_option( self::SETTINGS_KEY, array() );
-		return wp_parse_args( is_array( $saved ) ? $saved : array(), self::default_settings() );
+		$saved = get_option( self::SETTINGS_KEY, false );
+		if ( false === $saved ) {
+			// Fall back to the pre-rename option key so upgrades keep their settings.
+			$saved = get_option( self::LEGACY_SETTINGS_KEY, array() );
+		}
+		if ( ! is_array( $saved ) ) {
+			$saved = array();
+		}
+		// Older installs only stored interval_minutes; derive seconds from it.
+		if ( ! isset( $saved['interval_seconds'] ) && isset( $saved['interval_minutes'] ) ) {
+			$saved['interval_seconds'] = absint( $saved['interval_minutes'] ) * MINUTE_IN_SECONDS;
+		}
+		return wp_parse_args( $saved, self::default_settings() );
+	}
+
+	/**
+	 * Allowed check intervals in seconds (5 seconds up to 60 minutes).
+	 */
+	private static function allowed_intervals() {
+		return array( 5, 30, 60, 300, 600, 900, 1800, 3600 );
+	}
+
+	private static function interval_seconds( $settings ) {
+		$seconds = isset( $settings['interval_seconds'] ) ? absint( $settings['interval_seconds'] ) : 0;
+		if ( ! in_array( $seconds, self::allowed_intervals(), true ) ) {
+			$minutes = isset( $settings['interval_minutes'] ) ? absint( $settings['interval_minutes'] ) : 5;
+			$seconds = $minutes * MINUTE_IN_SECONDS;
+		}
+		if ( ! in_array( $seconds, self::allowed_intervals(), true ) ) {
+			$seconds = 300;
+		}
+		return $seconds;
+	}
+
+	private static function schedule_key( $seconds ) {
+		if ( $seconds < MINUTE_IN_SECONDS ) {
+			return 'wpgd_' . $seconds . '_seconds';
+		}
+		return 'wpgd_' . (int) ( $seconds / MINUTE_IN_SECONDS ) . '_minutes';
+	}
+
+	private static function interval_label( $seconds ) {
+		if ( $seconds < MINUTE_IN_SECONDS ) {
+			return sprintf( _n( 'Every %d second', 'Every %d seconds', $seconds, 'wp-git-deployer' ), $seconds );
+		}
+		$minutes = (int) ( $seconds / MINUTE_IN_SECONDS );
+		return sprintf( _n( 'Every %d minute', 'Every %d minutes', $minutes, 'wp-git-deployer' ), $minutes );
 	}
 
 	private static function status() {
-		$saved    = get_option( self::STATUS_KEY, array() );
+		$saved = get_option( self::STATUS_KEY, false );
+		if ( false === $saved ) {
+			$saved = get_option( self::LEGACY_STATUS_KEY, array() );
+		}
 		$defaults = self::default_status();
 		if ( ! is_array( $saved ) ) {
 			$saved = array();
@@ -117,7 +189,8 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 				'repo_subdir' => $settings['plugin_repo_subdir'],
 				'slug'           => $settings['plugin_slug'],
 				'enabled'       => $settings['plugin_enabled'],
-				'token_constant' => 'GHAD_PLUGIN_GITHUB_TOKEN',
+				'token_constant'       => 'WP_GIT_DEPLOYER_PLUGIN_GITHUB_TOKEN',
+				'legacy_token_constant' => 'GHAD_PLUGIN_GITHUB_TOKEN',
 			);
 		}
 		return array(
@@ -127,7 +200,8 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 			'repo_subdir' => $settings['repo_subdir'],
 			'slug'           => $settings['theme_slug'],
 			'enabled'       => $settings['auto_enabled'],
-			'token_constant' => 'GHAD_GITHUB_TOKEN',
+			'token_constant'       => 'WP_GIT_DEPLOYER_GITHUB_TOKEN',
+			'legacy_token_constant' => 'GHAD_GITHUB_TOKEN',
 		);
 	}
 
@@ -155,11 +229,11 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	}
 
 	public static function add_cron_schedules( $schedules ) {
-		foreach ( array( 5, 10, 15, 30, 60 ) as $minutes ) {
-			$key                = 'ghad_' . $minutes . '_minutes';
+		foreach ( self::allowed_intervals() as $seconds ) {
+			$key                = self::schedule_key( $seconds );
 			$schedules[ $key ] = array(
-				'interval' => $minutes * MINUTE_IN_SECONDS,
-				'display'  => sprintf( 'Every %d minutes', $minutes ),
+				'interval' => $seconds,
+				'display'  => $seconds < MINUTE_IN_SECONDS ? sprintf( 'Every %d seconds', $seconds ) : sprintf( 'Every %d minutes', (int) ( $seconds / MINUTE_IN_SECONDS ) ),
 			);
 		}
 		return $schedules;
@@ -167,8 +241,8 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 
 	public static function add_admin_page() {
 		add_management_page(
-			__( 'GitHub Auto Deploy', 'github-theme-auto-deploy' ),
-			__( 'GitHub Auto Deploy', 'github-theme-auto-deploy' ),
+			__( 'WP Git Deployer', 'wp-git-deployer' ),
+			__( 'WP Git Deployer', 'wp-git-deployer' ),
 			'manage_options',
 			self::ADMIN_PAGE,
 			array( __CLASS__, 'render_admin_page' )
@@ -179,13 +253,13 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		if ( 'tools_page_' . self::ADMIN_PAGE !== $hook_suffix ) {
 			return;
 		}
-		wp_enqueue_style( 'ghad-admin', plugins_url( 'assets/admin.css', __FILE__ ), array(), self::VERSION );
-		wp_enqueue_script( 'ghad-admin', plugins_url( 'assets/admin.js', __FILE__ ), array(), self::VERSION, true );
+		wp_enqueue_style( 'wpgd-admin', plugins_url( 'assets/admin.css', __FILE__ ), array(), self::VERSION );
+		wp_enqueue_script( 'wpgd-admin', plugins_url( 'assets/admin.js', __FILE__ ), array(), self::VERSION, true );
 	}
 
 	public static function add_plugin_action_links( $links ) {
 		$url = add_query_arg( 'page', self::ADMIN_PAGE, admin_url( 'tools.php' ) );
-		array_unshift( $links, '<a href="' . esc_url( $url ) . '">' . esc_html__( 'Configure', 'github-theme-auto-deploy' ) . '</a>' );
+		array_unshift( $links, '<a href="' . esc_url( $url ) . '">' . esc_html__( 'Configure', 'wp-git-deployer' ) . '</a>' );
 		return $links;
 	}
 
@@ -201,123 +275,123 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$theme_active  = ! empty( $theme_target['enabled'] ) && self::target_is_configured( $theme_target );
 		$plugin_active = ! empty( $plugin_target['enabled'] ) && self::target_is_configured( $plugin_target );
 		$any_active    = $theme_active || $plugin_active;
-		$notice        = isset( $_GET['ghad_notice'] ) ? sanitize_key( wp_unslash( $_GET['ghad_notice'] ) ) : '';
+		$notice        = isset( $_GET['wp_git_deployer_notice'] ) ? sanitize_key( wp_unslash( $_GET['wp_git_deployer_notice'] ) ) : '';
 		$notices       = array(
-			'saved'             => array( 'success', __( 'Settings saved. Enabled targets will deploy automatically when their branches change.', 'github-theme-auto-deploy' ) ),
-			'paused'            => array( 'success', __( 'Settings saved. Both deployment targets are paused.', 'github-theme-auto-deploy' ) ),
-			'invalid_theme'     => array( 'error', __( 'Check the theme repository URL, branch, and destination folder.', 'github-theme-auto-deploy' ) ),
-			'invalid_plugin'    => array( 'error', __( 'Check the plugin repository URL, branch, and destination folder.', 'github-theme-auto-deploy' ) ),
-			'bad_theme_subdir'  => array( 'error', __( 'The theme source folder must be a safe relative path.', 'github-theme-auto-deploy' ) ),
-			'bad_plugin_subdir' => array( 'error', __( 'The plugin source folder must be a safe relative path.', 'github-theme-auto-deploy' ) ),
-			'bad_token'         => array( 'error', __( 'The token format is invalid. Use a GitHub personal access token with letters, numbers, and underscores.', 'github-theme-auto-deploy' ) ),
-			'bad_interval'      => array( 'error', __( 'Choose one of the available check intervals.', 'github-theme-auto-deploy' ) ),
-			'controller_target' => array( 'error', __( 'The auto-deployer cannot replace its own plugin folder. Choose a different plugin destination folder.', 'github-theme-auto-deploy' ) ),
+			'saved'             => array( 'success', __( 'Settings saved. Enabled targets will deploy automatically when their branches change.', 'wp-git-deployer' ) ),
+			'paused'            => array( 'success', __( 'Settings saved. Both deployment targets are paused.', 'wp-git-deployer' ) ),
+			'invalid_theme'     => array( 'error', __( 'Check the theme repository URL, branch, and destination folder.', 'wp-git-deployer' ) ),
+			'invalid_plugin'    => array( 'error', __( 'Check the plugin repository URL, branch, and destination folder.', 'wp-git-deployer' ) ),
+			'bad_theme_subdir'  => array( 'error', __( 'The theme source folder must be a safe relative path.', 'wp-git-deployer' ) ),
+			'bad_plugin_subdir' => array( 'error', __( 'The plugin source folder must be a safe relative path.', 'wp-git-deployer' ) ),
+			'bad_token'         => array( 'error', __( 'The token format is invalid. Use a GitHub personal access token with letters, numbers, and underscores.', 'wp-git-deployer' ) ),
+			'bad_interval'      => array( 'error', __( 'Choose one of the available check intervals.', 'wp-git-deployer' ) ),
+			'controller_target' => array( 'error', __( 'The auto-deployer cannot replace its own plugin folder. Choose a different plugin destination folder.', 'wp-git-deployer' ) ),
 		);
 		$badge_class   = $any_active ? 'is-on' : 'is-off';
 		if ( $theme_active && $plugin_active ) {
-			$badge_text = __( 'Theme and plugin auto-deploy are on', 'github-theme-auto-deploy' );
+			$badge_text = __( 'Theme and plugin auto-deploy are on', 'wp-git-deployer' );
 		} elseif ( $theme_active ) {
-			$badge_text = __( 'Theme auto-deploy is on', 'github-theme-auto-deploy' );
+			$badge_text = __( 'Theme auto-deploy is on', 'wp-git-deployer' );
 		} elseif ( $plugin_active ) {
-			$badge_text = __( 'Plugin auto-deploy is on', 'github-theme-auto-deploy' );
+			$badge_text = __( 'Plugin auto-deploy is on', 'wp-git-deployer' );
 		} elseif ( ! empty( $theme_target['repo_url'] ) || ! empty( $plugin_target['repo_url'] ) ) {
-			$badge_text = __( 'Deployment is paused', 'github-theme-auto-deploy' );
+			$badge_text = __( 'Deployment is paused', 'wp-git-deployer' );
 		} else {
-			$badge_text = __( 'Set up a theme, plugin, or both', 'github-theme-auto-deploy' );
+			$badge_text = __( 'Set up a theme, plugin, or both', 'wp-git-deployer' );
 		}
 		$next_check = wp_next_scheduled( self::CRON_HOOK );
 		?>
-		<div class="wrap ghad-wrap">
-			<div class="ghad-header">
+		<div class="wrap wpgd-wrap">
+			<div class="wpgd-header">
 				<div>
-					<div class="ghad-kicker"><?php esc_html_e( 'One dashboard. Two deployment targets.', 'github-theme-auto-deploy' ); ?></div>
-					<h1><?php esc_html_e( 'GitHub Auto Deploy', 'github-theme-auto-deploy' ); ?></h1>
-					<p class="ghad-intro"><?php esc_html_e( 'Connect a theme repository, a plugin repository, or both. WordPress checks each selected branch and deploys new commits automatically.', 'github-theme-auto-deploy' ); ?></p>
+					<div class="wpgd-kicker"><?php esc_html_e( 'One dashboard. Two deployment targets.', 'wp-git-deployer' ); ?></div>
+					<h1><?php esc_html_e( 'WP Git Deployer', 'wp-git-deployer' ); ?></h1>
+					<p class="wpgd-intro"><?php esc_html_e( 'Connect a theme repository, a plugin repository, or both. WordPress checks each selected branch and deploys new commits automatically.', 'wp-git-deployer' ); ?></p>
 				</div>
-				<div class="ghad-live-badge <?php echo esc_attr( $badge_class ); ?>"><span class="ghad-status-dot" aria-hidden="true"></span><?php echo esc_html( $badge_text ); ?></div>
+				<div class="wpgd-live-badge <?php echo esc_attr( $badge_class ); ?>"><span class="wpgd-status-dot" aria-hidden="true"></span><?php echo esc_html( $badge_text ); ?></div>
 			</div>
 
 			<?php if ( isset( $notices[ $notice ] ) ) : ?>
-				<div class="notice notice-<?php echo esc_attr( $notices[ $notice ][0] ); ?> is-dismissible ghad-notice"><p><?php echo esc_html( $notices[ $notice ][1] ); ?></p></div>
+				<div class="notice notice-<?php echo esc_attr( $notices[ $notice ][0] ); ?> is-dismissible wpgd-notice"><p><?php echo esc_html( $notices[ $notice ][1] ); ?></p></div>
 			<?php endif; ?>
 
 			<?php if ( defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON ) : ?>
-				<div class="ghad-wpcron-warning"><strong><?php esc_html_e( 'One hosting setting to check:', 'github-theme-auto-deploy' ); ?></strong> <?php esc_html_e( 'WordPress-Cron is disabled. Ask your host to schedule wp-cron.php at least as often as the interval you choose below.', 'github-theme-auto-deploy' ); ?></div>
+				<div class="wpgd-wpcron-warning"><strong><?php esc_html_e( 'One hosting setting to check:', 'wp-git-deployer' ); ?></strong> <?php esc_html_e( 'WordPress-Cron is disabled. Ask your host to schedule wp-cron.php at least as often as the interval you choose below.', 'wp-git-deployer' ); ?></div>
 			<?php endif; ?>
 
-			<div class="ghad-stats" aria-label="<?php esc_attr_e( 'Deployment overview', 'github-theme-auto-deploy' ); ?>">
-				<div class="ghad-stat">
-					<span class="ghad-stat-label"><?php esc_html_e( 'Theme target', 'github-theme-auto-deploy' ); ?></span>
-					<strong><?php echo esc_html( ! empty( $theme_target['repo_url'] ) ? ( $theme_active ? __( 'Automatic deployment on', 'github-theme-auto-deploy' ) : __( 'Configured, but paused', 'github-theme-auto-deploy' ) ) : __( 'Not configured', 'github-theme-auto-deploy' ) ); ?></strong>
+			<div class="wpgd-stats" aria-label="<?php esc_attr_e( 'Deployment overview', 'wp-git-deployer' ); ?>">
+				<div class="wpgd-stat">
+					<span class="wpgd-stat-label"><?php esc_html_e( 'Theme target', 'wp-git-deployer' ); ?></span>
+					<strong><?php echo esc_html( ! empty( $theme_target['repo_url'] ) ? ( $theme_active ? __( 'Automatic deployment on', 'wp-git-deployer' ) : __( 'Configured, but paused', 'wp-git-deployer' ) ) : __( 'Not configured', 'wp-git-deployer' ) ); ?></strong>
 					<small><?php echo esc_html( self::format_time( $status['theme']['last_deploy_time'] ) ); ?></small>
 				</div>
-				<div class="ghad-stat">
-					<span class="ghad-stat-label"><?php esc_html_e( 'Plugin target', 'github-theme-auto-deploy' ); ?></span>
-					<strong><?php echo esc_html( ! empty( $plugin_target['repo_url'] ) ? ( $plugin_active ? __( 'Automatic deployment on', 'github-theme-auto-deploy' ) : __( 'Configured, but paused', 'github-theme-auto-deploy' ) ) : __( 'Not configured', 'github-theme-auto-deploy' ) ); ?></strong>
+				<div class="wpgd-stat">
+					<span class="wpgd-stat-label"><?php esc_html_e( 'Plugin target', 'wp-git-deployer' ); ?></span>
+					<strong><?php echo esc_html( ! empty( $plugin_target['repo_url'] ) ? ( $plugin_active ? __( 'Automatic deployment on', 'wp-git-deployer' ) : __( 'Configured, but paused', 'wp-git-deployer' ) ) : __( 'Not configured', 'wp-git-deployer' ) ); ?></strong>
 					<small><?php echo esc_html( self::format_time( $status['plugin']['last_deploy_time'] ) ); ?></small>
 				</div>
-				<div class="ghad-stat">
-					<span class="ghad-stat-label"><?php esc_html_e( 'Last check', 'github-theme-auto-deploy' ); ?></span>
+				<div class="wpgd-stat">
+					<span class="wpgd-stat-label"><?php esc_html_e( 'Last check', 'wp-git-deployer' ); ?></span>
 					<strong><?php echo esc_html( self::format_time( max( (int) $status['theme']['last_checked'], (int) $status['plugin']['last_checked'] ) ) ); ?></strong>
-					<small><?php esc_html_e( 'WordPress-Cron checks enabled targets', 'github-theme-auto-deploy' ); ?></small>
+					<small><?php esc_html_e( 'WordPress-Cron checks enabled targets', 'wp-git-deployer' ); ?></small>
 				</div>
-				<div class="ghad-stat">
-					<span class="ghad-stat-label"><?php esc_html_e( 'Next check', 'github-theme-auto-deploy' ); ?></span>
+				<div class="wpgd-stat">
+					<span class="wpgd-stat-label"><?php esc_html_e( 'Next check', 'wp-git-deployer' ); ?></span>
 					<strong><?php echo esc_html( self::format_time( $next_check ? $next_check : 0 ) ); ?></strong>
-					<small><?php echo esc_html( sprintf( __( 'Every %d minutes', 'github-theme-auto-deploy' ), absint( $settings['interval_minutes'] ) ) ); ?></small>
+					<small><?php echo esc_html( self::interval_label( self::interval_seconds( $settings ) ) ); ?></small>
 				</div>
 			</div>
 
-			<div class="ghad-main-grid">
+			<div class="wpgd-main-grid">
 				<main>
-					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="ghad-form">
-						<input type="hidden" name="action" value="ghad_save_settings" />
-						<?php wp_nonce_field( 'ghad_save_settings' ); ?>
+					<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="wpgd-form">
+						<input type="hidden" name="action" value="wp_git_deployer_save_settings" />
+						<?php wp_nonce_field( 'wp_git_deployer_save_settings' ); ?>
 						<?php self::render_target_card( 'theme', $settings, $status['theme'] ); ?>
 						<?php self::render_target_card( 'plugin', $settings, $status['plugin'] ); ?>
 
-						<section class="ghad-card">
-							<div class="ghad-section-heading">
-								<span class="ghad-step-number">3</span>
-								<div><h2><?php esc_html_e( 'Set the shared check schedule', 'github-theme-auto-deploy' ); ?></h2><p><?php esc_html_e( 'This interval applies to both targets. You can enable either one or both.', 'github-theme-auto-deploy' ); ?></p></div>
+						<section class="wpgd-card">
+							<div class="wpgd-section-heading">
+								<span class="wpgd-step-number">3</span>
+								<div><h2><?php esc_html_e( 'Set the shared check schedule', 'wp-git-deployer' ); ?></h2><p><?php esc_html_e( 'This interval applies to both targets. You can enable either one or both.', 'wp-git-deployer' ); ?></p></div>
 							</div>
-							<div class="ghad-field">
-								<label class="ghad-label" for="ghad_interval_minutes"><?php esc_html_e( 'Check GitHub', 'github-theme-auto-deploy' ); ?></label>
-								<div class="ghad-schedule-line">
-									<select class="ghad-control" name="ghad_interval_minutes" id="ghad_interval_minutes">
-										<?php foreach ( array( 5, 10, 15, 30, 60 ) as $minutes ) : ?>
-											<option value="<?php echo esc_attr( $minutes ); ?>" <?php selected( (int) $settings['interval_minutes'], $minutes ); ?>><?php echo esc_html( sprintf( _n( 'Every %d minute', 'Every %d minutes', $minutes, 'github-theme-auto-deploy' ), $minutes ) ); ?></option>
+							<div class="wpgd-field">
+								<label class="wpgd-label" for="wpgd_interval_seconds"><?php esc_html_e( 'Check GitHub', 'wp-git-deployer' ); ?></label>
+								<div class="wpgd-schedule-line">
+									<select class="wpgd-control" name="wpgd_interval_seconds" id="wpgd_interval_seconds">
+										<?php foreach ( self::allowed_intervals() as $seconds ) : ?>
+											<option value="<?php echo esc_attr( $seconds ); ?>" <?php selected( self::interval_seconds( $settings ), $seconds ); ?>><?php echo esc_html( self::interval_label( $seconds ) ); ?></option>
 										<?php endforeach; ?>
 									</select>
-									<span><?php esc_html_e( 'and deploy each target if its branch has changed.', 'github-theme-auto-deploy' ); ?></span>
+									<span><?php esc_html_e( 'and deploy each target if its branch has changed.', 'wp-git-deployer' ); ?></span>
 								</div>
-								<p class="ghad-cron-note"><?php esc_html_e( 'WordPress-Cron runs when your site receives visits, so a quiet site may check late. For reliable timing, ask your host to call wp-cron.php at this interval.', 'github-theme-auto-deploy' ); ?></p>
+								<p class="wpgd-cron-note"><?php esc_html_e( 'WordPress-Cron runs when your site receives visits, so a quiet site may check late. For a true every-5-seconds check, ask your host to call wp-cron.php every 5 seconds. Frequent checks use more GitHub API quota.', 'wp-git-deployer' ); ?></p>
 							</div>
 						</section>
 
-						<div class="ghad-actions">
-							<button type="submit" class="button button-primary button-hero ghad-save"><?php esc_html_e( 'Save settings', 'github-theme-auto-deploy' ); ?></button>
-							<span class="ghad-save-note"><?php esc_html_e( 'Set up a theme, a plugin, or both. Once saved, new commits deploy without another click.', 'github-theme-auto-deploy' ); ?></span>
+						<div class="wpgd-actions">
+							<button type="submit" class="button button-primary button-hero wpgd-save"><?php esc_html_e( 'Save settings', 'wp-git-deployer' ); ?></button>
+							<span class="wpgd-save-note"><?php esc_html_e( 'Set up a theme, a plugin, or both. Once saved, new commits deploy without another click.', 'wp-git-deployer' ); ?></span>
 						</div>
 					</form>
 				</main>
 
-				<aside class="ghad-sidebar">
-					<div class="ghad-card ghad-side-card">
-						<h2><?php esc_html_e( 'How it works', 'github-theme-auto-deploy' ); ?></h2>
-						<ol class="ghad-how-list">
-							<li><strong><?php esc_html_e( 'Set up either target.', 'github-theme-auto-deploy' ); ?></strong> <?php esc_html_e( 'Use separate repository settings for the theme and plugin.', 'github-theme-auto-deploy' ); ?></li>
-							<li><strong><?php esc_html_e( 'Save once.', 'github-theme-auto-deploy' ); ?></strong> <?php esc_html_e( 'The enabled targets are checked on the shared schedule.', 'github-theme-auto-deploy' ); ?></li>
-							<li><strong><?php esc_html_e( 'Commits deploy automatically.', 'github-theme-auto-deploy' ); ?></strong> <?php esc_html_e( 'Each target is validated and updated independently.', 'github-theme-auto-deploy' ); ?></li>
+				<aside class="wpgd-sidebar">
+					<div class="wpgd-card wpgd-side-card">
+						<h2><?php esc_html_e( 'How it works', 'wp-git-deployer' ); ?></h2>
+						<ol class="wpgd-how-list">
+							<li><strong><?php esc_html_e( 'Set up either target.', 'wp-git-deployer' ); ?></strong> <?php esc_html_e( 'Use separate repository settings for the theme and plugin.', 'wp-git-deployer' ); ?></li>
+							<li><strong><?php esc_html_e( 'Save once.', 'wp-git-deployer' ); ?></strong> <?php esc_html_e( 'The enabled targets are checked on the shared schedule.', 'wp-git-deployer' ); ?></li>
+							<li><strong><?php esc_html_e( 'Commits deploy automatically.', 'wp-git-deployer' ); ?></strong> <?php esc_html_e( 'Each target is validated and updated independently.', 'wp-git-deployer' ); ?></li>
 						</ol>
 					</div>
-					<div class="ghad-card ghad-side-card ghad-warning-card">
-						<h2><?php esc_html_e( 'Before you start', 'github-theme-auto-deploy' ); ?></h2>
+					<div class="wpgd-card wpgd-side-card wpgd-warning-card">
+						<h2><?php esc_html_e( 'Before you start', 'wp-git-deployer' ); ?></h2>
 						<ul>
-							<li><?php esc_html_e( 'The selected destination folder is mirrored from GitHub. Local-only files and edits are removed.', 'github-theme-auto-deploy' ); ?></li>
-							<li><?php esc_html_e( 'PHP must be able to write to both wp-content/themes and wp-content/plugins for the targets you enable.', 'github-theme-auto-deploy' ); ?></li>
-							<li><?php esc_html_e( 'Themes and plugins can execute PHP. Only deploy repositories and branches you trust.', 'github-theme-auto-deploy' ); ?></li>
-							<li><?php esc_html_e( 'The auto-deployer will not replace its own plugin folder.', 'github-theme-auto-deploy' ); ?></li>
+							<li><?php esc_html_e( 'The selected destination folder is mirrored from GitHub. Local-only files and edits are removed.', 'wp-git-deployer' ); ?></li>
+							<li><?php esc_html_e( 'PHP must be able to write to both wp-content/themes and wp-content/plugins for the targets you enable.', 'wp-git-deployer' ); ?></li>
+							<li><?php esc_html_e( 'Themes and plugins can execute PHP. Only deploy repositories and branches you trust.', 'wp-git-deployer' ); ?></li>
+							<li><?php esc_html_e( 'The auto-deployer will not replace its own plugin folder.', 'wp-git-deployer' ); ?></li>
 						</ul>
 					</div>
 				</aside>
@@ -329,86 +403,86 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	private static function render_target_card( $type, $settings, $target_status ) {
 		$is_plugin        = 'plugin' === $type;
 		$target           = self::target_settings( $settings, $type );
-		$label            = $is_plugin ? __( 'Plugin', 'github-theme-auto-deploy' ) : __( 'Theme', 'github-theme-auto-deploy' );
-		$target_lower     = $is_plugin ? __( 'plugin', 'github-theme-auto-deploy' ) : __( 'theme', 'github-theme-auto-deploy' );
-		$post_prefix      = $is_plugin ? 'ghad_plugin_' : 'ghad_';
-		$enabled_name     = $is_plugin ? 'ghad_plugin_enabled' : 'ghad_auto_enabled';
-		$enabled_id       = $is_plugin ? 'ghad_plugin_enabled' : 'ghad_theme_enabled';
+		$label            = $is_plugin ? __( 'Plugin', 'wp-git-deployer' ) : __( 'Theme', 'wp-git-deployer' );
+		$target_lower     = $is_plugin ? __( 'plugin', 'wp-git-deployer' ) : __( 'theme', 'wp-git-deployer' );
+		$post_prefix      = $is_plugin ? 'wpgd_plugin_' : 'wpgd_';
+		$enabled_name     = $is_plugin ? 'wpgd_plugin_enabled' : 'wpgd_auto_enabled';
+		$enabled_id       = $is_plugin ? 'wpgd_plugin_enabled' : 'wpgd_theme_enabled';
 		$url_name         = $post_prefix . 'repo_url';
 		$branch_name      = $post_prefix . 'branch';
 		$subdir_name      = $post_prefix . 'repo_subdir';
-		$slug_name        = $is_plugin ? 'ghad_plugin_slug' : 'ghad_theme_slug';
+		$slug_name        = $is_plugin ? 'wpgd_plugin_slug' : 'wpgd_theme_slug';
 		$token_name       = $post_prefix . 'github_token';
 		$clear_token_name = $post_prefix . 'clear_token';
 		$active           = ! empty( $target['enabled'] ) && self::target_is_configured( $target );
 		$configured       = ! empty( $target['repo_url'] );
-		$target_state     = $active ? __( 'Auto-deploy on', 'github-theme-auto-deploy' ) : ( $configured ? __( 'Paused', 'github-theme-auto-deploy' ) : __( 'Not configured', 'github-theme-auto-deploy' ) );
+		$target_state     = $active ? __( 'Auto-deploy on', 'wp-git-deployer' ) : ( $configured ? __( 'Paused', 'wp-git-deployer' ) : __( 'Not configured', 'wp-git-deployer' ) );
 		$auth_label       = self::token_source_label( $target );
 		$auth_configured  = '' !== self::github_token( $target );
 		?>
-		<section class="ghad-card ghad-target-card ghad-target-<?php echo esc_attr( $type ); ?>">
-			<div class="ghad-section-heading">
-				<span class="ghad-step-number"><?php echo $is_plugin ? '2' : '1'; ?></span>
-				<div class="ghad-target-heading-copy"><h2><?php echo esc_html( sprintf( __( 'Deploy a WordPress %s', 'github-theme-auto-deploy' ), $target_lower ) ); ?></h2><p><?php echo $is_plugin ? esc_html__( 'Use a plugin repo and destination folder under wp-content/plugins.', 'github-theme-auto-deploy' ) : esc_html__( 'Use a theme repo and destination folder under wp-content/themes.', 'github-theme-auto-deploy' ); ?></p></div>
-				<span class="ghad-target-pill <?php echo $active ? 'is-on' : 'is-off'; ?>"><?php echo esc_html( $target_state ); ?></span>
+		<section class="wpgd-card wpgd-target-card wpgd-target-<?php echo esc_attr( $type ); ?>">
+			<div class="wpgd-section-heading">
+				<span class="wpgd-step-number"><?php echo $is_plugin ? '2' : '1'; ?></span>
+				<div class="wpgd-target-heading-copy"><h2><?php echo esc_html( sprintf( __( 'Deploy a WordPress %s', 'wp-git-deployer' ), $target_lower ) ); ?></h2><p><?php echo $is_plugin ? esc_html__( 'Use a plugin repo and destination folder under wp-content/plugins.', 'wp-git-deployer' ) : esc_html__( 'Use a theme repo and destination folder under wp-content/themes.', 'wp-git-deployer' ); ?></p></div>
+				<span class="wpgd-target-pill <?php echo $active ? 'is-on' : 'is-off'; ?>"><?php echo esc_html( $target_state ); ?></span>
 			</div>
 
-			<label class="ghad-auto-row">
+			<label class="wpgd-auto-row">
 				<input type="checkbox" id="<?php echo esc_attr( $enabled_id ); ?>" name="<?php echo esc_attr( $enabled_name ); ?>" value="1" <?php checked( ! empty( $target['enabled'] ) ); ?> />
-				<span><strong><?php echo esc_html( sprintf( __( 'Automatically deploy this %s', 'github-theme-auto-deploy' ), $target_lower ) ); ?></strong><span><?php esc_html_e( 'Turn this off to pause this target without deleting its settings.', 'github-theme-auto-deploy' ); ?></span></span>
+				<span><strong><?php echo esc_html( sprintf( __( 'Automatically deploy this %s', 'wp-git-deployer' ), $target_lower ) ); ?></strong><span><?php esc_html_e( 'Turn this off to pause this target without deleting its settings.', 'wp-git-deployer' ); ?></span></span>
 			</label>
 
-			<div class="ghad-field-grid">
-				<div class="ghad-field">
-					<label class="ghad-label" for="<?php echo esc_attr( $url_name ); ?>"><?php esc_html_e( 'GitHub repository URL', 'github-theme-auto-deploy' ); ?><span class="ghad-required"><?php esc_html_e( 'Required when enabled', 'github-theme-auto-deploy' ); ?></span></label>
-					<input class="ghad-control" name="<?php echo esc_attr( $url_name ); ?>" id="<?php echo esc_attr( $url_name ); ?>" type="url" data-ghad-required="<?php echo esc_attr( $type ); ?>" placeholder="https://github.com/owner/repository" value="<?php echo esc_attr( $target['repo_url'] ); ?>" />
-					<p class="ghad-help"><?php esc_html_e( 'Paste the repository page URL. Public repos need no token.', 'github-theme-auto-deploy' ); ?></p>
+			<div class="wpgd-field-grid">
+				<div class="wpgd-field">
+					<label class="wpgd-label" for="<?php echo esc_attr( $url_name ); ?>"><?php esc_html_e( 'GitHub repository URL', 'wp-git-deployer' ); ?><span class="wpgd-required"><?php esc_html_e( 'Required when enabled', 'wp-git-deployer' ); ?></span></label>
+					<input class="wpgd-control" name="<?php echo esc_attr( $url_name ); ?>" id="<?php echo esc_attr( $url_name ); ?>" type="url" data-wpgd-required="<?php echo esc_attr( $type ); ?>" placeholder="https://github.com/owner/repository" value="<?php echo esc_attr( $target['repo_url'] ); ?>" />
+					<p class="wpgd-help"><?php esc_html_e( 'Paste the repository page URL. Public repos need no token.', 'wp-git-deployer' ); ?></p>
 				</div>
-				<div class="ghad-field">
-					<label class="ghad-label" for="<?php echo esc_attr( $branch_name ); ?>"><?php esc_html_e( 'Branch', 'github-theme-auto-deploy' ); ?><span class="ghad-required"><?php esc_html_e( 'Required when enabled', 'github-theme-auto-deploy' ); ?></span></label>
-					<input class="ghad-control" name="<?php echo esc_attr( $branch_name ); ?>" id="<?php echo esc_attr( $branch_name ); ?>" type="text" data-ghad-required="<?php echo esc_attr( $type ); ?>" placeholder="main" value="<?php echo esc_attr( $target['branch'] ); ?>" />
-					<p class="ghad-help"><?php esc_html_e( 'Use the exact branch name from GitHub.', 'github-theme-auto-deploy' ); ?></p>
+				<div class="wpgd-field">
+					<label class="wpgd-label" for="<?php echo esc_attr( $branch_name ); ?>"><?php esc_html_e( 'Branch', 'wp-git-deployer' ); ?><span class="wpgd-required"><?php esc_html_e( 'Required when enabled', 'wp-git-deployer' ); ?></span></label>
+					<input class="wpgd-control" name="<?php echo esc_attr( $branch_name ); ?>" id="<?php echo esc_attr( $branch_name ); ?>" type="text" data-wpgd-required="<?php echo esc_attr( $type ); ?>" placeholder="main" value="<?php echo esc_attr( $target['branch'] ); ?>" />
+					<p class="wpgd-help"><?php esc_html_e( 'Use the exact branch name from GitHub.', 'wp-git-deployer' ); ?></p>
 				</div>
 			</div>
 
-			<div class="ghad-field">
-				<label class="ghad-label" for="<?php echo esc_attr( $token_name ); ?>"><?php esc_html_e( 'GitHub access token', 'github-theme-auto-deploy' ); ?><span class="ghad-optional"><?php esc_html_e( 'Only needed for a private repo', 'github-theme-auto-deploy' ); ?></span></label>
-				<div class="ghad-token-control">
-					<input class="ghad-control" name="<?php echo esc_attr( $token_name ); ?>" id="<?php echo esc_attr( $token_name ); ?>" type="password" value="" autocomplete="new-password" placeholder="<?php esc_attr_e( 'Paste a fine-grained personal access token', 'github-theme-auto-deploy' ); ?>" />
-					<button class="button ghad-token-toggle" type="button" data-ghad-toggle-token="<?php echo esc_attr( $token_name ); ?>" aria-controls="<?php echo esc_attr( $token_name ); ?>" aria-pressed="false"><?php esc_html_e( 'Show', 'github-theme-auto-deploy' ); ?></button>
+			<div class="wpgd-field">
+				<label class="wpgd-label" for="<?php echo esc_attr( $token_name ); ?>"><?php esc_html_e( 'GitHub access token', 'wp-git-deployer' ); ?><span class="wpgd-optional"><?php esc_html_e( 'Only needed for a private repo', 'wp-git-deployer' ); ?></span></label>
+				<div class="wpgd-token-control">
+					<input class="wpgd-control" name="<?php echo esc_attr( $token_name ); ?>" id="<?php echo esc_attr( $token_name ); ?>" type="password" value="" autocomplete="new-password" placeholder="<?php esc_attr_e( 'Paste a fine-grained personal access token', 'wp-git-deployer' ); ?>" />
+					<button class="button wpgd-token-toggle" type="button" data-wpgd-toggle-token="<?php echo esc_attr( $token_name ); ?>" aria-controls="<?php echo esc_attr( $token_name ); ?>" aria-pressed="false"><?php esc_html_e( 'Show', 'wp-git-deployer' ); ?></button>
 				</div>
-				<p class="ghad-help"><?php esc_html_e( 'Use a fine-grained token limited to this repo with Contents: Read-only permission. Leave blank to keep the saved token.', 'github-theme-auto-deploy' ); ?></p>
-				<span class="ghad-auth-state <?php echo $auth_configured ? 'has-token' : ''; ?>"><?php echo esc_html( $auth_label ); ?></span>
+				<p class="wpgd-help"><?php esc_html_e( 'Use a fine-grained token limited to this repo with Contents: Read-only permission. Leave blank to keep the saved token.', 'wp-git-deployer' ); ?></p>
+				<span class="wpgd-auth-state <?php echo $auth_configured ? 'has-token' : ''; ?>"><?php echo esc_html( $auth_label ); ?></span>
 				<?php if ( ! empty( $target['github_token'] ) ) : ?>
-					<label class="ghad-clear-token"><input type="checkbox" name="<?php echo esc_attr( $clear_token_name ); ?>" value="1" /> <?php esc_html_e( 'Remove this saved token', 'github-theme-auto-deploy' ); ?></label>
+					<label class="wpgd-clear-token"><input type="checkbox" name="<?php echo esc_attr( $clear_token_name ); ?>" value="1" /> <?php esc_html_e( 'Remove this saved token', 'wp-git-deployer' ); ?></label>
 				<?php endif; ?>
-				<div class="ghad-private-help">
-					<strong><?php esc_html_e( 'Token storage', 'github-theme-auto-deploy' ); ?></strong>
-					<p><?php esc_html_e( 'A token entered here is saved in the WordPress database and never shown again. For stronger protection, define the matching constant in wp-config.php; it takes priority over a saved token.', 'github-theme-auto-deploy' ); ?></p>
-					<details><summary><?php esc_html_e( 'Show secure wp-config.php example', 'github-theme-auto-deploy' ); ?></summary>
-						<p><?php esc_html_e( 'Use the theme constant for the theme repo and the plugin constant for the plugin repo. Do not commit either token to GitHub.', 'github-theme-auto-deploy' ); ?></p>
-						<code><?php echo $is_plugin ? "define( 'GHAD_PLUGIN_GITHUB_TOKEN', 'your_token_here' );" : "define( 'GHAD_GITHUB_TOKEN', 'your_token_here' );"; ?></code>
+				<div class="wpgd-private-help">
+					<strong><?php esc_html_e( 'Token storage', 'wp-git-deployer' ); ?></strong>
+					<p><?php esc_html_e( 'A token entered here is saved in the WordPress database and never shown again. For stronger protection, define the matching constant in wp-config.php; it takes priority over a saved token.', 'wp-git-deployer' ); ?></p>
+					<details><summary><?php esc_html_e( 'Show secure wp-config.php example', 'wp-git-deployer' ); ?></summary>
+						<p><?php esc_html_e( 'Use the theme constant for the theme repo and the plugin constant for the plugin repo. Do not commit either token to GitHub.', 'wp-git-deployer' ); ?></p>
+						<code><?php echo $is_plugin ? "define( 'WP_GIT_DEPLOYER_PLUGIN_GITHUB_TOKEN', 'your_token_here' );" : "define( 'WP_GIT_DEPLOYER_GITHUB_TOKEN', 'your_token_here' );"; ?></code>
 					</details>
 				</div>
 			</div>
 
-			<div class="ghad-field-grid">
-				<div class="ghad-field">
-					<label class="ghad-label" for="<?php echo esc_attr( $subdir_name ); ?>"><?php esc_html_e( 'Source folder inside the repo', 'github-theme-auto-deploy' ); ?><span class="ghad-optional"><?php esc_html_e( 'Optional', 'github-theme-auto-deploy' ); ?></span></label>
-					<input class="ghad-control" name="<?php echo esc_attr( $subdir_name ); ?>" id="<?php echo esc_attr( $subdir_name ); ?>" type="text" value="<?php echo esc_attr( $target['repo_subdir'] ); ?>" placeholder="Leave blank if at repo root" />
-					<p class="ghad-help"><?php esc_html_e( 'For a monorepo, enter a relative folder path.', 'github-theme-auto-deploy' ); ?></p>
+			<div class="wpgd-field-grid">
+				<div class="wpgd-field">
+					<label class="wpgd-label" for="<?php echo esc_attr( $subdir_name ); ?>"><?php esc_html_e( 'Source folder inside the repo', 'wp-git-deployer' ); ?><span class="wpgd-optional"><?php esc_html_e( 'Optional', 'wp-git-deployer' ); ?></span></label>
+					<input class="wpgd-control" name="<?php echo esc_attr( $subdir_name ); ?>" id="<?php echo esc_attr( $subdir_name ); ?>" type="text" value="<?php echo esc_attr( $target['repo_subdir'] ); ?>" placeholder="Leave blank if at repo root" />
+					<p class="wpgd-help"><?php esc_html_e( 'For a monorepo, enter a relative folder path.', 'wp-git-deployer' ); ?></p>
 				</div>
-				<div class="ghad-field">
-					<label class="ghad-label" for="<?php echo esc_attr( $slug_name ); ?>"><?php esc_html_e( 'Destination folder name', 'github-theme-auto-deploy' ); ?><span class="ghad-optional"><?php esc_html_e( 'Optional', 'github-theme-auto-deploy' ); ?></span></label>
-					<input class="ghad-control" name="<?php echo esc_attr( $slug_name ); ?>" id="<?php echo esc_attr( $slug_name ); ?>" type="text" value="<?php echo esc_attr( $target['slug'] ); ?>" placeholder="Defaults to repository name" />
-					<p class="ghad-help"><?php echo $is_plugin ? esc_html__( 'This folder under wp-content/plugins will be replaced. The auto-deployer cannot replace its own folder.', 'github-theme-auto-deploy' ) : esc_html__( 'This folder under wp-content/themes will be replaced. Use the existing theme folder name to update it.', 'github-theme-auto-deploy' ); ?></p>
+				<div class="wpgd-field">
+					<label class="wpgd-label" for="<?php echo esc_attr( $slug_name ); ?>"><?php esc_html_e( 'Destination folder name', 'wp-git-deployer' ); ?><span class="wpgd-optional"><?php esc_html_e( 'Optional', 'wp-git-deployer' ); ?></span></label>
+					<input class="wpgd-control" name="<?php echo esc_attr( $slug_name ); ?>" id="<?php echo esc_attr( $slug_name ); ?>" type="text" value="<?php echo esc_attr( $target['slug'] ); ?>" placeholder="Defaults to repository name" />
+					<p class="wpgd-help"><?php echo $is_plugin ? esc_html__( 'This folder under wp-content/plugins will be replaced. The auto-deployer cannot replace its own folder.', 'wp-git-deployer' ) : esc_html__( 'This folder under wp-content/themes will be replaced. Use the existing theme folder name to update it.', 'wp-git-deployer' ); ?></p>
 				</div>
 			</div>
-			<p class="ghad-help"><?php echo $is_plugin ? esc_html__( 'The selected folder must contain a top-level PHP file with a WordPress Plugin Name header.', 'github-theme-auto-deploy' ) : esc_html__( 'The selected folder must contain style.css and index.php or templates/index.html.', 'github-theme-auto-deploy' ); ?></p>
+			<p class="wpgd-help"><?php echo $is_plugin ? esc_html__( 'The selected folder must contain a top-level PHP file with a WordPress Plugin Name header.', 'wp-git-deployer' ) : esc_html__( 'The selected folder must contain style.css and index.php or templates/index.html.', 'wp-git-deployer' ); ?></p>
 
-			<div class="ghad-target-result">
-				<strong><?php echo esc_html( sprintf( __( 'Latest %s activity', 'github-theme-auto-deploy' ), $target_lower ) ); ?>:</strong> <?php echo esc_html( $target_status['last_message'] ); ?>
-				<?php if ( ! empty( $target_status['last_error'] ) ) : ?><p class="ghad-activity-error"><strong><?php esc_html_e( 'Needs attention:', 'github-theme-auto-deploy' ); ?></strong> <?php echo esc_html( $target_status['last_error'] ); ?></p><?php endif; ?>
+			<div class="wpgd-target-result">
+				<strong><?php echo esc_html( sprintf( __( 'Latest %s activity', 'wp-git-deployer' ), $target_lower ) ); ?>:</strong> <?php echo esc_html( $target_status['last_message'] ); ?>
+				<?php if ( ! empty( $target_status['last_error'] ) ) : ?><p class="wpgd-activity-error"><strong><?php esc_html_e( 'Needs attention:', 'wp-git-deployer' ); ?></strong> <?php echo esc_html( $target_status['last_error'] ); ?></p><?php endif; ?>
 			</div>
 		</section>
 		<?php
@@ -418,43 +492,53 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		if ( null === $settings ) {
 			$settings = self::target_settings( self::settings(), 'theme' );
 		}
-		$constant_name = ! empty( $settings['token_constant'] ) ? $settings['token_constant'] : 'GHAD_GITHUB_TOKEN';
-		if ( defined( $constant_name ) ) {
-			$constant_token = constant( $constant_name );
-			if ( is_string( $constant_token ) && '' !== trim( $constant_token ) ) {
-				return trim( $constant_token );
+		foreach ( array( 'token_constant', 'legacy_token_constant' ) as $key ) {
+			if ( empty( $settings[ $key ] ) ) {
+				continue;
+			}
+			$constant_name = $settings[ $key ];
+			if ( defined( $constant_name ) ) {
+				$constant_token = constant( $constant_name );
+				if ( is_string( $constant_token ) && '' !== trim( $constant_token ) ) {
+					return trim( $constant_token );
+				}
 			}
 		}
 		return isset( $settings['github_token'] ) && is_string( $settings['github_token'] ) ? trim( $settings['github_token'] ) : '';
 	}
 
 	private static function token_source_label( $settings ) {
-		$constant_name = ! empty( $settings['token_constant'] ) ? $settings['token_constant'] : 'GHAD_GITHUB_TOKEN';
-		if ( defined( $constant_name ) ) {
-			$constant_token = constant( $constant_name );
-			if ( is_string( $constant_token ) && '' !== trim( $constant_token ) ) {
-				return __( 'Using wp-config.php constant', 'github-theme-auto-deploy' );
+		foreach ( array( 'token_constant', 'legacy_token_constant' ) as $key ) {
+			if ( empty( $settings[ $key ] ) ) {
+				continue;
+			}
+			$constant_name = $settings[ $key ];
+			if ( defined( $constant_name ) ) {
+				$constant_token = constant( $constant_name );
+				if ( is_string( $constant_token ) && '' !== trim( $constant_token ) ) {
+					return __( 'Using wp-config.php constant', 'wp-git-deployer' );
+				}
 			}
 		}
 		if ( ! empty( $settings['github_token'] ) ) {
-			return __( 'Using saved plugin token', 'github-theme-auto-deploy' );
+			return __( 'Using saved plugin token', 'wp-git-deployer' );
 		}
-		return __( 'No token — public repositories only', 'github-theme-auto-deploy' );
+		return __( 'No token — public repositories only', 'wp-git-deployer' );
 	}
 
 	private static function format_time( $timestamp ) {
 		$timestamp = (int) $timestamp;
 		if ( $timestamp <= 0 ) {
-			return __( 'Never', 'github-theme-auto-deploy' );
+			return __( 'Never', 'wp-git-deployer' );
 		}
 		return wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $timestamp );
 	}
 
 	public static function save_settings() {
 		if ( ! current_user_can( 'manage_options' ) ) {
-			wp_die( esc_html__( 'You do not have permission to change these settings.', 'github-theme-auto-deploy' ) );
+			wp_die( esc_html__( 'You do not have permission to change these settings.', 'wp-git-deployer' ) );
 		}
-		check_admin_referer( 'ghad_save_settings' );
+		check_admin_referer( 'wp_git_deployer_save_settings' );
 
 		$old_settings = self::settings();
 		$theme_input  = self::read_target_submission( 'theme', $old_settings );
@@ -465,8 +549,15 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		if ( is_wp_error( $plugin_input ) ) {
 			self::redirect_with_notice( $plugin_input->get_error_code() );
 		}
-		$interval = absint( self::posted_text( 'ghad_interval_minutes' ) );
-		if ( ! in_array( $interval, array( 5, 10, 15, 30, 60 ), true ) ) {
+		$interval = absint( self::posted_text( 'wpgd_interval_seconds' ) );
+		if ( ! $interval ) {
+			// Fall back to the legacy minutes field from older forms.
+			$legacy_minutes = absint( self::posted_text( 'wpgd_interval_minutes' ) );
+			if ( $legacy_minutes ) {
+				$interval = $legacy_minutes * MINUTE_IN_SECONDS;
+			}
+		}
+		if ( ! in_array( $interval, self::allowed_intervals(), true ) ) {
 			self::redirect_with_notice( 'bad_interval' );
 		}
 
@@ -483,7 +574,9 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$new_settings['plugin_repo_subdir']  = $plugin_input['repo_subdir'];
 		$new_settings['plugin_slug']         = $plugin_input['slug'];
 		$new_settings['plugin_enabled']      = $plugin_input['enabled'] ? 1 : 0;
-		$new_settings['interval_minutes']    = $interval;
+		$new_settings['interval_seconds']    = $interval;
+		// Keep the legacy minutes key in sync for older versions / downgrades.
+		$new_settings['interval_minutes']    = $interval >= MINUTE_IN_SECONDS ? (int) ( $interval / MINUTE_IN_SECONDS ) : 1;
 
 		$status = self::status();
 		foreach ( array( 'theme', 'plugin' ) as $type ) {
@@ -491,7 +584,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 			$new_target = 'theme' === $type ? $theme_input : $plugin_input;
 			if ( (string) $old_target['repo_url'] !== (string) $new_target['repo_url'] || (string) $old_target['branch'] !== (string) $new_target['branch'] || (string) $old_target['repo_subdir'] !== (string) $new_target['repo_subdir'] || (string) $old_target['slug'] !== (string) $new_target['slug'] ) {
 				$status[ $type ] = self::default_target_status();
-				$status[ $type ]['last_message'] = __( 'Settings saved. Waiting for the next automatic check.', 'github-theme-auto-deploy' );
+				$status[ $type ]['last_message'] = __( 'Settings saved. Waiting for the next automatic check.', 'wp-git-deployer' );
 			}
 		}
 
@@ -514,14 +607,14 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 
 	private static function read_target_submission( $type, $old_settings ) {
 		$is_plugin = 'plugin' === $type;
-		$prefix    = $is_plugin ? 'ghad_plugin_' : 'ghad_';
+		$prefix    = $is_plugin ? 'wpgd_plugin_' : 'wpgd_';
 		$repo_key  = $prefix . 'repo_url';
 		$branch_key = $prefix . 'branch';
 		$subdir_key = $prefix . 'repo_subdir';
-		$slug_key  = $is_plugin ? 'ghad_plugin_slug' : 'ghad_theme_slug';
+		$slug_key  = $is_plugin ? 'wpgd_plugin_slug' : 'wpgd_theme_slug';
 		$token_key = $prefix . 'github_token';
 		$clear_key = $prefix . 'clear_token';
-		$enabled_key = $is_plugin ? 'ghad_plugin_enabled' : 'ghad_auto_enabled';
+		$enabled_key = $is_plugin ? 'wpgd_plugin_enabled' : 'wpgd_auto_enabled';
 		$kind = $is_plugin ? 'plugin' : 'theme';
 
 		$repo_input = self::posted_text( $repo_key );
@@ -578,7 +671,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$url = add_query_arg(
 			array(
 				'page'        => self::ADMIN_PAGE,
-				'ghad_notice' => $notice,
+				'wp_git_deployer_notice' => $notice,
 			),
 			admin_url( 'tools.php' )
 		);
@@ -588,6 +681,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 
 	private static function sync_schedule() {
 		wp_clear_scheduled_hook( self::CRON_HOOK );
+		wp_clear_scheduled_hook( self::LEGACY_CRON_HOOK );
 		self::ensure_schedule();
 	}
 
@@ -596,11 +690,8 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		if ( ! self::any_target_enabled( $settings ) || wp_next_scheduled( self::CRON_HOOK ) ) {
 			return;
 		}
-		$interval = absint( $settings['interval_minutes'] );
-		if ( ! in_array( $interval, array( 5, 10, 15, 30, 60 ), true ) ) {
-			$interval = 5;
-		}
-		wp_schedule_event( time() + MINUTE_IN_SECONDS, 'ghad_' . $interval . '_minutes', self::CRON_HOOK );
+		$interval = self::interval_seconds( $settings );
+		wp_schedule_event( time() + min( MINUTE_IN_SECONDS, $interval ), self::schedule_key( $interval ), self::CRON_HOOK );
 	}
 
 	private static function parse_github_repo( $url ) {
@@ -691,7 +782,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 
 		$repo = self::parse_github_repo( $target['repo_url'] );
 		if ( ! $repo || ! self::valid_branch( $target['branch'] ) ) {
-			self::record_target_error( $type, __( 'The saved repository URL or branch is invalid.', 'github-theme-auto-deploy' ) );
+			self::record_target_error( $type, __( 'The saved repository URL or branch is invalid.', 'wp-git-deployer' ) );
 			return;
 		}
 
@@ -707,7 +798,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$target_status = self::status()[ $type ];
 		if ( hash_equals( (string) $target_status['last_config_hash'], $config_hash ) && hash_equals( (string) $target_status['last_deployed_sha'], $sha ) ) {
 			$target_status['last_error']   = '';
-			$target_status['last_message'] = sprintf( __( 'No new commits on %s.', 'github-theme-auto-deploy' ), $target['branch'] );
+			$target_status['last_message'] = sprintf( __( 'No new commits on %s.', 'wp-git-deployer' ), $target['branch'] );
 			self::store_target_status( $type, $target_status );
 			return;
 		}
@@ -722,9 +813,9 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$target_status['last_deployed_sha'] = $sha;
 		$target_status['last_config_hash']  = $config_hash;
 		$target_status['last_error']        = '';
-		$target_status['last_message']      = sprintf( __( 'Automatically deployed commit %s.', 'github-theme-auto-deploy' ), substr( $sha, 0, 12 ) );
+		$target_status['last_message']      = sprintf( __( 'Automatically deployed commit %s.', 'wp-git-deployer' ), substr( $sha, 0, 12 ) );
 		if ( ! empty( $result['cleanup_warning'] ) ) {
-			$target_status['last_message'] .= ' ' . __( 'The previous hidden backup could not be removed.', 'github-theme-auto-deploy' );
+			$target_status['last_message'] .= ' ' . __( 'The previous hidden backup could not be removed.', 'wp-git-deployer' );
 		}
 		self::store_target_status( $type, $target_status );
 	}
@@ -745,7 +836,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	private static function record_target_error( $type, $message ) {
 		$status                 = self::status()[ $type ];
 		$status['last_error']   = substr( wp_strip_all_tags( (string) $message ), 0, 600 );
-		$status['last_message'] = __( 'Automatic deployment did not complete.', 'github-theme-auto-deploy' );
+		$status['last_message'] = __( 'Automatic deployment did not complete.', 'wp-git-deployer' );
 		self::store_target_status( $type, $status );
 	}
 
@@ -754,7 +845,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$api_url = add_query_arg( array( 'sha' => $branch, 'per_page' => 1 ), $api_url );
 		$headers = array(
 			'Accept'               => 'application/vnd.github+json',
-			'User-Agent'           => 'WordPress-GitHub-Theme-Auto-Deploy/' . self::VERSION,
+			'User-Agent'           => 'WP-Git-Deployer/' . self::VERSION,
 			'X-GitHub-Api-Version' => '2022-11-28',
 		);
 		if ( '' !== $token ) {
@@ -769,15 +860,15 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 			)
 		);
 		if ( is_wp_error( $response ) ) {
-			return new WP_Error( 'ghad_github_request', 'GitHub API request failed: ' . $response->get_error_message() );
+			return new WP_Error( 'wpgd_github_request', 'GitHub API request failed: ' . $response->get_error_message() );
 		}
 		$http_code = (int) wp_remote_retrieve_response_code( $response );
 		if ( 200 !== $http_code ) {
-			return new WP_Error( 'ghad_github_http', sprintf( 'GitHub returned HTTP %d. Check the repository URL, branch, token permissions, and GitHub API rate limit.', $http_code ) );
+			return new WP_Error( 'wpgd_github_http', sprintf( 'GitHub returned HTTP %d. Check the repository URL, branch, token permissions, and GitHub API rate limit.', $http_code ) );
 		}
 		$commits = json_decode( wp_remote_retrieve_body( $response ), true );
 		if ( ! is_array( $commits ) || empty( $commits[0]['sha'] ) || ! preg_match( '/^[a-f0-9]{40}$/i', $commits[0]['sha'] ) ) {
-			return new WP_Error( 'ghad_github_response', 'GitHub did not return a valid commit for the selected branch.' );
+			return new WP_Error( 'wpgd_github_response', 'GitHub did not return a valid commit for the selected branch.' );
 		}
 		return strtolower( $commits[0]['sha'] );
 	}
@@ -792,7 +883,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$headers = array(
 			'Accept'               => 'application/vnd.github+json',
 			'Authorization'        => 'Bearer ' . $token,
-			'User-Agent'           => 'WordPress-GitHub-Theme-Auto-Deploy/' . self::VERSION,
+			'User-Agent'           => 'WP-Git-Deployer/' . self::VERSION,
 			'X-GitHub-Api-Version' => '2022-11-28',
 		);
 		$response = wp_remote_get(
@@ -805,19 +896,19 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 			)
 		);
 		if ( is_wp_error( $response ) ) {
-			return new WP_Error( 'ghad_private_archive', 'GitHub could not prepare the private repository archive: ' . $response->get_error_message() );
+			return new WP_Error( 'wpgd_private_archive', 'GitHub could not prepare the private repository archive: ' . $response->get_error_message() );
 		}
 		$http_code = (int) wp_remote_retrieve_response_code( $response );
 		if ( ! in_array( $http_code, array( 301, 302, 303, 307, 308 ), true ) ) {
-			return new WP_Error( 'ghad_private_archive', sprintf( 'GitHub returned HTTP %d for the archive. Verify the token has access to this repository and Contents: Read-only permission.', $http_code ) );
+			return new WP_Error( 'wpgd_private_archive', sprintf( 'GitHub returned HTTP %d for the archive. Verify the token has access to this repository and Contents: Read-only permission.', $http_code ) );
 		}
 		$location = wp_remote_retrieve_header( $response, 'location' );
 		if ( ! is_string( $location ) || '' === $location ) {
-			return new WP_Error( 'ghad_private_archive', 'GitHub did not provide a repository archive download location.' );
+			return new WP_Error( 'wpgd_private_archive', 'GitHub did not provide a repository archive download location.' );
 		}
 		$location_parts = wp_parse_url( $location );
 		if ( ! is_array( $location_parts ) || empty( $location_parts['scheme'] ) || 'https' !== strtolower( $location_parts['scheme'] ) || empty( $location_parts['host'] ) || 'codeload.github.com' !== strtolower( $location_parts['host'] ) || isset( $location_parts['user'] ) || isset( $location_parts['pass'] ) || isset( $location_parts['port'] ) || isset( $location_parts['fragment'] ) ) {
-			return new WP_Error( 'ghad_private_archive', 'GitHub returned an unexpected archive host; the download was blocked.' );
+			return new WP_Error( 'wpgd_private_archive', 'GitHub returned an unexpected archive host; the download was blocked.' );
 		}
 		return download_url( $location, 120 );
 	}
@@ -826,25 +917,25 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$token    = self::github_token( $settings );
 		$zip_file = self::download_github_archive( $repo, $sha, $token );
 		if ( is_wp_error( $zip_file ) ) {
-			return new WP_Error( 'ghad_download', 'Could not download the GitHub source archive: ' . $zip_file->get_error_message() );
+			return new WP_Error( 'wpgd_download', 'Could not download the GitHub source archive: ' . $zip_file->get_error_message() );
 		}
 
 		$zip_size = @filesize( $zip_file );
 		if ( false === $zip_size || $zip_size <= 0 || $zip_size > self::MAX_ZIP_BYTES ) {
 			@unlink( $zip_file );
-			return new WP_Error( 'ghad_zip_size', 'The GitHub archive is empty or exceeds the 100 MB download limit.' );
+			return new WP_Error( 'wpgd_zip_size', 'The GitHub archive is empty or exceeds the 100 MB download limit.' );
 		}
 
-		$temp_file = wp_tempnam( 'ghad-theme-deploy' );
+		$temp_file = wp_tempnam( 'wpgd-theme-deploy' );
 		if ( ! $temp_file ) {
 			@unlink( $zip_file );
-			return new WP_Error( 'ghad_temp', 'Could not create a temporary working directory.' );
+			return new WP_Error( 'wpgd_temp', 'Could not create a temporary working directory.' );
 		}
 		@unlink( $temp_file );
 		$work_dir = $temp_file . '-work';
 		if ( ! wp_mkdir_p( $work_dir ) ) {
 			@unlink( $zip_file );
-			return new WP_Error( 'ghad_temp', 'Could not create a temporary working directory.' );
+			return new WP_Error( 'wpgd_temp', 'Could not create a temporary working directory.' );
 		}
 
 		try {
@@ -855,12 +946,12 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 
 			$extract_dir = trailingslashit( $work_dir ) . 'extract';
 			if ( ! wp_mkdir_p( $extract_dir ) ) {
-				return new WP_Error( 'ghad_extract', 'Could not create the archive extraction directory.' );
+				return new WP_Error( 'wpgd_extract', 'Could not create the archive extraction directory.' );
 			}
 			require_once ABSPATH . 'wp-admin/includes/file.php';
 			$unzip_result = unzip_file( $zip_file, $extract_dir );
 			if ( is_wp_error( $unzip_result ) ) {
-				return new WP_Error( 'ghad_unzip', 'Could not unpack the GitHub archive: ' . $unzip_result->get_error_message() );
+				return new WP_Error( 'wpgd_unzip', 'Could not unpack the GitHub archive: ' . $unzip_result->get_error_message() );
 			}
 
 			$archive_root = self::find_archive_root( $extract_dir );
@@ -896,28 +987,28 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$zip = new ZipArchive();
 		$opened = $zip->open( $zip_file );
 		if ( true !== $opened ) {
-			return new WP_Error( 'ghad_invalid_zip', 'The downloaded GitHub archive is not a valid ZIP file.' );
+			return new WP_Error( 'wpgd_invalid_zip', 'The downloaded GitHub archive is not a valid ZIP file.' );
 		}
 		if ( $zip->numFiles > self::MAX_TREE_FILES ) {
 			$zip->close();
-			return new WP_Error( 'ghad_zip_entries', 'The archive contains too many files.' );
+			return new WP_Error( 'wpgd_zip_entries', 'The archive contains too many files.' );
 		}
 		$total_size = 0;
 		for ( $index = 0; $index < $zip->numFiles; $index++ ) {
 			$name = $zip->getNameIndex( $index );
 			if ( ! is_string( $name ) || '' === $name ) {
 				$zip->close();
-				return new WP_Error( 'ghad_zip_path', 'The archive contains an invalid file path.' );
+				return new WP_Error( 'wpgd_zip_path', 'The archive contains an invalid file path.' );
 			}
 			$name = str_replace( '\\', '/', $name );
 			if ( '/' === substr( $name, 0, 1 ) || preg_match( '/^[A-Za-z]:/', $name ) || preg_match( '/[\x00-\x1F]/', $name ) ) {
 				$zip->close();
-				return new WP_Error( 'ghad_zip_path', 'The archive contains an unsafe file path.' );
+				return new WP_Error( 'wpgd_zip_path', 'The archive contains an unsafe file path.' );
 			}
 			foreach ( explode( '/', rtrim( $name, '/' ) ) as $component ) {
 				if ( '..' === $component || '.' === $component ) {
 					$zip->close();
-					return new WP_Error( 'ghad_zip_path', 'The archive contains a path traversal entry.' );
+					return new WP_Error( 'wpgd_zip_path', 'The archive contains a path traversal entry.' );
 				}
 			}
 			$stats = $zip->statIndex( $index );
@@ -925,7 +1016,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 				$total_size += (int) $stats['size'];
 				if ( $total_size > self::MAX_TREE_BYTES ) {
 					$zip->close();
-					return new WP_Error( 'ghad_zip_expansion', 'The expanded archive exceeds the 250 MB limit.' );
+					return new WP_Error( 'wpgd_zip_expansion', 'The expanded archive exceeds the 250 MB limit.' );
 				}
 			}
 			if ( method_exists( $zip, 'getExternalAttributesIndex' ) ) {
@@ -935,7 +1026,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 					$mode = ( $attributes >> 16 ) & 0170000;
 					if ( 0120000 === $mode ) {
 						$zip->close();
-						return new WP_Error( 'ghad_zip_symlink', 'The archive contains a symbolic link, which is not allowed.' );
+						return new WP_Error( 'wpgd_zip_symlink', 'The archive contains a symbolic link, which is not allowed.' );
 					}
 				}
 			}
@@ -947,7 +1038,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	private static function find_archive_root( $extract_dir ) {
 		$entries = @scandir( $extract_dir );
 		if ( ! is_array( $entries ) ) {
-			return new WP_Error( 'ghad_archive_root', 'Could not read the extracted GitHub archive.' );
+			return new WP_Error( 'wpgd_archive_root', 'Could not read the extracted GitHub archive.' );
 		}
 		$directories = array();
 		foreach ( $entries as $entry ) {
@@ -956,16 +1047,16 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 			}
 			$path = trailingslashit( $extract_dir ) . $entry;
 			if ( is_link( $path ) ) {
-				return new WP_Error( 'ghad_archive_root', 'The archive contains an unexpected symbolic link.' );
+				return new WP_Error( 'wpgd_archive_root', 'The archive contains an unexpected symbolic link.' );
 			}
 			if ( is_dir( $path ) ) {
 				$directories[] = $path;
 			} else {
-				return new WP_Error( 'ghad_archive_root', 'The archive does not have the expected GitHub folder structure.' );
+				return new WP_Error( 'wpgd_archive_root', 'The archive does not have the expected GitHub folder structure.' );
 			}
 		}
 		if ( 1 !== count( $directories ) ) {
-			return new WP_Error( 'ghad_archive_root', 'The archive does not contain exactly one repository folder.' );
+			return new WP_Error( 'wpgd_archive_root', 'The archive does not contain exactly one repository folder.' );
 		}
 		return $directories[0];
 	}
@@ -973,28 +1064,28 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	private static function resolve_source_folder( $archive_root, $subdir ) {
 		$root_real = realpath( $archive_root );
 		if ( false === $root_real ) {
-			return new WP_Error( 'ghad_source', 'Could not locate the repository folder in the archive.' );
+			return new WP_Error( 'wpgd_source', 'Could not locate the repository folder in the archive.' );
 		}
 		$current = $root_real;
 		if ( '' !== $subdir ) {
 			foreach ( explode( '/', $subdir ) as $component ) {
 				$current = trailingslashit( $current ) . $component;
 				if ( is_link( $current ) ) {
-					return new WP_Error( 'ghad_source_link', 'The selected source folder contains a symbolic link.' );
+					return new WP_Error( 'wpgd_source_link', 'The selected source folder contains a symbolic link.' );
 				}
 				if ( ! is_dir( $current ) ) {
-					return new WP_Error( 'ghad_source_missing', 'The configured source subdirectory was not found in the selected branch.' );
+					return new WP_Error( 'wpgd_source_missing', 'The configured source subdirectory was not found in the selected branch.' );
 				}
 			}
 		}
 		$source_real = realpath( $current );
 		if ( false === $source_real ) {
-			return new WP_Error( 'ghad_source', 'Could not resolve the selected source folder.' );
+			return new WP_Error( 'wpgd_source', 'Could not resolve the selected source folder.' );
 		}
 		$normalized_root   = trailingslashit( wp_normalize_path( $root_real ) );
 		$normalized_source = wp_normalize_path( $source_real );
 		if ( $normalized_source !== rtrim( $normalized_root, '/' ) && 0 !== strpos( $normalized_source, $normalized_root ) ) {
-			return new WP_Error( 'ghad_source_escape', 'The selected source folder resolves outside the repository archive.' );
+			return new WP_Error( 'wpgd_source_escape', 'The selected source folder resolves outside the repository archive.' );
 		}
 		return $source_real;
 	}
@@ -1010,23 +1101,23 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 			foreach ( $iterator as $item ) {
 				$count++;
 				if ( $count > self::MAX_TREE_FILES ) {
-					return new WP_Error( 'ghad_tree_entries', 'The selected source folder contains too many files.' );
+					return new WP_Error( 'wpgd_tree_entries', 'The selected source folder contains too many files.' );
 				}
 				if ( $item->isLink() ) {
-					return new WP_Error( 'ghad_tree_symlink', 'The selected source contains a symbolic link, which is not allowed.' );
+					return new WP_Error( 'wpgd_tree_symlink', 'The selected source contains a symbolic link, which is not allowed.' );
 				}
 				if ( ! $item->isDir() ) {
 					if ( ! $item->isFile() ) {
-						return new WP_Error( 'ghad_tree_type', 'The selected source contains an unsupported file type.' );
+						return new WP_Error( 'wpgd_tree_type', 'The selected source contains an unsupported file type.' );
 					}
 					$bytes += (int) $item->getSize();
 					if ( $bytes > self::MAX_TREE_BYTES ) {
-						return new WP_Error( 'ghad_tree_size', 'The selected source folder expands beyond the 250 MB limit.' );
+						return new WP_Error( 'wpgd_tree_size', 'The selected source folder expands beyond the 250 MB limit.' );
 					}
 				}
 			}
 		} catch ( Throwable $error ) {
-			return new WP_Error( 'ghad_tree_scan', 'Could not safely inspect the selected source folder.' );
+			return new WP_Error( 'wpgd_tree_scan', 'Could not safely inspect the selected source folder.' );
 		}
 		return true;
 	}
@@ -1038,16 +1129,16 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	private static function validate_theme_folder( $folder ) {
 		$style = trailingslashit( $folder ) . 'style.css';
 		if ( ! is_file( $style ) || is_link( $style ) || @filesize( $style ) > 1048576 ) {
-			return new WP_Error( 'ghad_not_theme', 'The selected folder is not a valid WordPress theme: style.css is missing or too large.' );
+			return new WP_Error( 'wpgd_not_theme', 'The selected folder is not a valid WordPress theme: style.css is missing or too large.' );
 		}
 		$header = @file_get_contents( $style, false, null, 0, 65536 );
 		if ( ! is_string( $header ) || ! preg_match( '/^[ \t\/*#@]*Theme Name\s*:/mi', $header ) ) {
-			return new WP_Error( 'ghad_theme_header', 'The theme style.css must include a WordPress Theme Name header.' );
+			return new WP_Error( 'wpgd_theme_header', 'The theme style.css must include a WordPress Theme Name header.' );
 		}
 		$classic_index = trailingslashit( $folder ) . 'index.php';
 		$block_index   = trailingslashit( $folder ) . 'templates/index.html';
 		if ( ( ! is_file( $classic_index ) || is_link( $classic_index ) ) && ( ! is_file( $block_index ) || is_link( $block_index ) ) ) {
-			return new WP_Error( 'ghad_theme_index', 'The theme must contain index.php or templates/index.html.' );
+			return new WP_Error( 'wpgd_theme_index', 'The theme must contain index.php or templates/index.html.' );
 		}
 		return true;
 	}
@@ -1055,7 +1146,7 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	private static function validate_plugin_folder( $folder ) {
 		$entries = @scandir( $folder );
 		if ( ! is_array( $entries ) ) {
-			return new WP_Error( 'ghad_plugin_folder', 'Could not read the selected plugin folder.' );
+			return new WP_Error( 'wpgd_plugin_folder', 'Could not read the selected plugin folder.' );
 		}
 		foreach ( $entries as $entry ) {
 			if ( '.' === $entry || '..' === $entry ) {
@@ -1070,12 +1161,12 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 				return true;
 			}
 		}
-		return new WP_Error( 'ghad_plugin_header', 'The plugin folder must contain a top-level PHP file with a WordPress Plugin Name header.' );
+		return new WP_Error( 'wpgd_plugin_header', 'The plugin folder must contain a top-level PHP file with a WordPress Plugin Name header.' );
 	}
 
 	private static function install_target_folder( $source, $type, $slug ) {
 		if ( ! in_array( $type, array( 'theme', 'plugin' ), true ) || ! preg_match( '/^[a-z0-9][a-z0-9_-]{0,49}$/', $slug ) ) {
-			return new WP_Error( 'ghad_slug', 'The destination folder name is invalid.' );
+			return new WP_Error( 'wpgd_slug', 'The destination folder name is invalid.' );
 		}
 		$target_label = 'plugin' === $type ? 'plugin' : 'theme';
 		if ( 'theme' === $type ) {
@@ -1084,42 +1175,42 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 			$root = defined( 'WP_PLUGIN_DIR' ) ? WP_PLUGIN_DIR : trailingslashit( WP_CONTENT_DIR ) . 'plugins';
 		}
 		if ( ! is_string( $root ) || '' === $root || ! is_dir( $root ) ) {
-			return new WP_Error( 'ghad_target_root', 'The WordPress ' . $target_label . ' directory could not be found.' );
+			return new WP_Error( 'wpgd_target_root', 'The WordPress ' . $target_label . ' directory could not be found.' );
 		}
 		$root = realpath( $root );
 		if ( false === $root || ! is_writable( $root ) ) {
-			return new WP_Error( 'ghad_target_permissions', 'The WordPress ' . $target_label . ' directory is not writable by PHP. Unattended deployment requires direct write permission.' );
+			return new WP_Error( 'wpgd_target_permissions', 'The WordPress ' . $target_label . ' directory is not writable by PHP. Unattended deployment requires direct write permission.' );
 		}
 
 		$target = trailingslashit( $root ) . $slug;
 		if ( 'plugin' === $type ) {
 			$controller_dir = realpath( dirname( __FILE__ ) );
 			if ( false !== $controller_dir && wp_normalize_path( $controller_dir ) === wp_normalize_path( $target ) ) {
-				return new WP_Error( 'ghad_controller_target', 'The auto-deployer cannot replace its own plugin folder.' );
+				return new WP_Error( 'wpgd_controller_target', 'The auto-deployer cannot replace its own plugin folder.' );
 			}
 		}
-		$backup = trailingslashit( $root ) . '.ghad-' . $type . '-' . $slug . '-backup';
-		$stage  = trailingslashit( $root ) . '.ghad-' . $type . '-' . $slug . '-stage-' . wp_generate_password( 10, false, false );
+		$backup = trailingslashit( $root ) . '.wpgd-' . $type . '-' . $slug . '-backup';
+		$stage  = trailingslashit( $root ) . '.wpgd-' . $type . '-' . $slug . '-stage-' . wp_generate_password( 10, false, false );
 
 		if ( is_link( $target ) ) {
-			return new WP_Error( 'ghad_target_link', 'The destination folder is a symbolic link; deployment stopped for safety.' );
+			return new WP_Error( 'wpgd_target_link', 'The destination folder is a symbolic link; deployment stopped for safety.' );
 		}
 		if ( ( file_exists( $target ) && ! is_dir( $target ) ) || is_link( $backup ) ) {
-			return new WP_Error( 'ghad_target_type', 'The destination or backup path is not a normal directory.' );
+			return new WP_Error( 'wpgd_target_type', 'The destination or backup path is not a normal directory.' );
 		}
 
 		// Recover a previous interrupted replacement before starting another deployment.
 		if ( ! file_exists( $target ) && is_dir( $backup ) ) {
 			if ( ! @rename( $backup, $target ) ) {
-				return new WP_Error( 'ghad_recovery', 'A previous hidden backup could not be restored. Check write permissions for the destination directory.' );
+				return new WP_Error( 'wpgd_recovery', 'A previous hidden backup could not be restored. Check write permissions for the destination directory.' );
 			}
 		}
 		if ( file_exists( $backup ) && ! self::remove_path( $backup ) ) {
-			return new WP_Error( 'ghad_backup_cleanup', 'Could not clear a previous hidden deployment backup.' );
+			return new WP_Error( 'wpgd_backup_cleanup', 'Could not clear a previous hidden deployment backup.' );
 		}
 		if ( file_exists( $stage ) || is_link( $stage ) ) {
 			if ( ! self::remove_path( $stage ) ) {
-				return new WP_Error( 'ghad_stage_cleanup', 'Could not clear a temporary deployment folder.' );
+				return new WP_Error( 'wpgd_stage_cleanup', 'Could not clear a temporary deployment folder.' );
 			}
 		}
 
@@ -1127,11 +1218,11 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$copy_result = copy_dir( $source, $stage );
 		if ( is_wp_error( $copy_result ) ) {
 			self::remove_path( $stage );
-			return new WP_Error( 'ghad_stage_copy', 'Could not copy the ' . $target_label . ' into staging: ' . $copy_result->get_error_message() );
+			return new WP_Error( 'wpgd_stage_copy', 'Could not copy the ' . $target_label . ' into staging: ' . $copy_result->get_error_message() );
 		}
 		if ( false === $copy_result ) {
 			self::remove_path( $stage );
-			return new WP_Error( 'ghad_stage_copy', 'Could not copy the ' . $target_label . ' into a staging folder.' );
+			return new WP_Error( 'wpgd_stage_copy', 'Could not copy the ' . $target_label . ' into a staging folder.' );
 		}
 		$stage_check = self::validate_target_folder( $stage, $type );
 		if ( is_wp_error( $stage_check ) ) {
@@ -1142,14 +1233,14 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 		$had_target = file_exists( $target );
 		if ( $had_target && ! @rename( $target, $backup ) ) {
 			self::remove_path( $stage );
-			return new WP_Error( 'ghad_target_backup', 'Could not move the existing ' . $target_label . ' aside. Check write permissions and ownership.' );
+			return new WP_Error( 'wpgd_target_backup', 'Could not move the existing ' . $target_label . ' aside. Check write permissions and ownership.' );
 		}
 		if ( ! @rename( $stage, $target ) ) {
 			if ( $had_target ) {
 				@rename( $backup, $target );
 			}
 			self::remove_path( $stage );
-			return new WP_Error( 'ghad_target_install', 'Could not move the staged ' . $target_label . ' into place. The previous version was restored where possible.' );
+			return new WP_Error( 'wpgd_target_install', 'Could not move the staged ' . $target_label . ' into place. The previous version was restored where possible.' );
 		}
 
 		if ( 'theme' === $type && function_exists( 'wp_clean_themes_cache' ) ) {
@@ -1206,6 +1297,6 @@ final class GHAD_GitHub_Theme_Auto_Deploy {
 	}
 }
 
-GHAD_GitHub_Theme_Auto_Deploy::init();
-register_activation_hook( __FILE__, array( 'GHAD_GitHub_Theme_Auto_Deploy', 'activate' ) );
-register_deactivation_hook( __FILE__, array( 'GHAD_GitHub_Theme_Auto_Deploy', 'deactivate' ) );
+WP_Git_Deployer::init();
+register_activation_hook( __FILE__, array( 'WP_Git_Deployer', 'activate' ) );
+register_deactivation_hook( __FILE__, array( 'WP_Git_Deployer', 'deactivate' ) );
