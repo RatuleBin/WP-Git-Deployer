@@ -1,4 +1,4 @@
-=== GitHub Theme & Plugin Auto Deploy ===
+=== WP Git Deployer ===
 Contributors: siteadministrator
 Tags: github, deployment, theme, plugin, cron
 Requires at least: 6.0
@@ -15,14 +15,14 @@ Configure a GitHub repository and branch for a theme, a plugin, or both. Each ta
 
 == Installation ==
 
-1. Upload github-theme-auto-deploy.zip through Plugins > Add New Plugin > Upload Plugin.
+1. Upload wp-git-deployer.zip through Plugins > Add New Plugin > Upload Plugin.
 2. Activate or replace the previous version.
-3. Open Tools > GitHub Auto Deploy, or click Configure beside the plugin.
+3. Open Tools > WP Git Deployer, or click Configure beside the plugin.
 4. Set up the Theme target, Plugin target, or both. Enable the target(s), choose an interval, and save.
 
 == Private repositories ==
 
-Create a fine-grained personal access token limited to the repository with Contents: Read-only permission. Set `GHAD_GITHUB_TOKEN` in wp-config.php for the theme repository and/or `GHAD_PLUGIN_GITHUB_TOKEN` for the plugin repository. Tokens may also be entered in their respective password fields; saved tokens are stored in the WordPress options database and are not displayed again. A wp-config.php constant takes precedence.
+Create a fine-grained personal access token limited to the repository with Contents: Read-only permission. Set `WP_GIT_DEPLOYER_GITHUB_TOKEN` in wp-config.php for the theme repository and/or `WP_GIT_DEPLOYER_PLUGIN_GITHUB_TOKEN` for the plugin repository. Tokens may also be entered in their respective password fields; saved tokens are stored in the WordPress options database and are not displayed again. A wp-config.php constant takes precedence.
 
 == Validation ==
 
@@ -35,7 +35,7 @@ Create a fine-grained personal access token limited to the repository with Conte
 * PHP must be able to write directly to the relevant wp-content/themes and/or wp-content/plugins directory for unattended deployments.
 * The auto-deployer refuses to replace its own plugin folder.
 * Themes and plugins can execute PHP. Only use repositories and branches you trust.
-* WordPress-Cron may run late on quiet sites. Configure a real server cron to call wp-cron.php at the selected interval for reliable timing.
+* WordPress-Cron may run late on quiet sites. Configure a real server cron to call wp-cron.php at the selected interval for reliable timing (every 5 seconds if you choose the 5-second check).
 
 == Changelog ==
 
