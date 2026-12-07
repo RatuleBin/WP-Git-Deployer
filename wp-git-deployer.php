@@ -82,6 +82,8 @@ final class WP_Git_Deployer {
 			'plugin_repo_subdir'   => '',
 			'plugin_slug'          => '',
 			'plugin_enabled'       => 0,
+			'auto_activate'        => 0,
+			'plugin_auto_activate' => 0,
 			'interval_minutes'     => 5,
 			'interval_seconds'     => 300,
 		);
@@ -189,6 +191,7 @@ final class WP_Git_Deployer {
 				'repo_subdir' => $settings['plugin_repo_subdir'],
 				'slug'           => $settings['plugin_slug'],
 				'enabled'       => $settings['plugin_enabled'],
+				'auto_activate' => ! empty( $settings['plugin_auto_activate'] ),
 				'token_constant'       => 'WP_GIT_DEPLOYER_PLUGIN_GITHUB_TOKEN',
 				'legacy_token_constant' => 'GHAD_PLUGIN_GITHUB_TOKEN',
 			);
@@ -200,6 +203,7 @@ final class WP_Git_Deployer {
 			'repo_subdir' => $settings['repo_subdir'],
 			'slug'           => $settings['theme_slug'],
 			'enabled'       => $settings['auto_enabled'],
+			'auto_activate' => ! empty( $settings['auto_activate'] ),
 			'token_constant'       => 'WP_GIT_DEPLOYER_GITHUB_TOKEN',
 			'legacy_token_constant' => 'GHAD_GITHUB_TOKEN',
 		);
@@ -408,6 +412,8 @@ final class WP_Git_Deployer {
 		$post_prefix      = $is_plugin ? 'wpgd_plugin_' : 'wpgd_';
 		$enabled_name     = $is_plugin ? 'wpgd_plugin_enabled' : 'wpgd_auto_enabled';
 		$enabled_id       = $is_plugin ? 'wpgd_plugin_enabled' : 'wpgd_theme_enabled';
+		$activate_name    = $is_plugin ? 'wpgd_plugin_auto_activate' : 'wpgd_auto_activate';
+		$activate_id      = $is_plugin ? 'wpgd_plugin_auto_activate' : 'wpgd_theme_auto_activate';
 		$url_name         = $post_prefix . 'repo_url';
 		$branch_name      = $post_prefix . 'branch';
 		$subdir_name      = $post_prefix . 'repo_subdir';
@@ -430,6 +436,11 @@ final class WP_Git_Deployer {
 			<label class="wpgd-auto-row">
 				<input type="checkbox" id="<?php echo esc_attr( $enabled_id ); ?>" name="<?php echo esc_attr( $enabled_name ); ?>" value="1" <?php checked( ! empty( $target['enabled'] ) ); ?> />
 				<span><strong><?php echo esc_html( sprintf( __( 'Automatically deploy this %s', 'wp-git-deployer' ), $target_lower ) ); ?></strong><span><?php esc_html_e( 'Turn this off to pause this target without deleting its settings.', 'wp-git-deployer' ); ?></span></span>
+			</label>
+
+			<label class="wpgd-auto-row">
+				<input type="checkbox" id="<?php echo esc_attr( $activate_id ); ?>" name="<?php echo esc_attr( $activate_name ); ?>" value="1" <?php checked( ! empty( $target['auto_activate'] ) ); ?> />
+				<span><strong><?php echo esc_html( sprintf( __( 'Automatically activate this %s after deployment', 'wp-git-deployer' ), $target_lower ) ); ?></strong><span><?php echo $is_plugin ? esc_html__( 'Activates the plugin right after its files are installed. Only enable for repositories you trust.', 'wp-git-deployer' ) : esc_html__( 'Switches the site to this theme right after its files are installed. Only enable for repositories you trust.', 'wp-git-deployer' ); ?></span></span>
 			</label>
 
 			<div class="wpgd-field-grid">
@@ -568,12 +579,14 @@ final class WP_Git_Deployer {
 		$new_settings['repo_subdir']         = $theme_input['repo_subdir'];
 		$new_settings['theme_slug']          = $theme_input['slug'];
 		$new_settings['auto_enabled']        = $theme_input['enabled'] ? 1 : 0;
+		$new_settings['auto_activate']       = ! empty( $theme_input['auto_activate'] ) ? 1 : 0;
 		$new_settings['plugin_repo_url']     = $plugin_input['repo_url'];
 		$new_settings['plugin_github_token'] = $plugin_input['github_token'];
 		$new_settings['plugin_branch']       = $plugin_input['branch'];
 		$new_settings['plugin_repo_subdir']  = $plugin_input['repo_subdir'];
 		$new_settings['plugin_slug']         = $plugin_input['slug'];
 		$new_settings['plugin_enabled']      = $plugin_input['enabled'] ? 1 : 0;
+		$new_settings['plugin_auto_activate'] = ! empty( $plugin_input['auto_activate'] ) ? 1 : 0;
 		$new_settings['interval_seconds']    = $interval;
 		// Keep the legacy minutes key in sync for older versions / downgrades.
 		$new_settings['interval_minutes']    = $interval >= MINUTE_IN_SECONDS ? (int) ( $interval / MINUTE_IN_SECONDS ) : 1;
@@ -615,11 +628,13 @@ final class WP_Git_Deployer {
 		$token_key = $prefix . 'github_token';
 		$clear_key = $prefix . 'clear_token';
 		$enabled_key = $is_plugin ? 'wpgd_plugin_enabled' : 'wpgd_auto_enabled';
+		$activate_key = $is_plugin ? 'wpgd_plugin_auto_activate' : 'wpgd_auto_activate';
 		$kind = $is_plugin ? 'plugin' : 'theme';
 
 		$repo_input = self::posted_text( $repo_key );
 		$repo = '' === $repo_input ? false : self::parse_github_repo( $repo_input );
 		$enabled = self::posted_checkbox( $enabled_key );
+		$auto_activate = self::posted_checkbox( $activate_key );
 		$branch_input = self::posted_text( $branch_key );
 		$branch = '' === $branch_input ? 'main' : $branch_input;
 		$subdir = self::normalize_repo_subdir( self::posted_text( $subdir_key ) );
@@ -664,6 +679,7 @@ final class WP_Git_Deployer {
 			'repo_subdir' => $subdir,
 			'slug'        => $slug,
 			'enabled'     => $enabled,
+			'auto_activate' => $auto_activate,
 		);
 	}
 
@@ -759,6 +775,12 @@ final class WP_Git_Deployer {
 			return;
 		}
 
+		// download_url(), unzip_file(), copy_dir() and activate_plugin() live in
+		// wp-admin/includes/*, which WordPress does not load during WP-Cron runs.
+		// Load them once here so every scheduled check can use them.
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+
 		try {
 			foreach ( array( 'theme', 'plugin' ) as $type ) {
 				$target = self::target_settings( $settings, $type );
@@ -817,7 +839,83 @@ final class WP_Git_Deployer {
 		if ( ! empty( $result['cleanup_warning'] ) ) {
 			$target_status['last_message'] .= ' ' . __( 'The previous hidden backup could not be removed.', 'wp-git-deployer' );
 		}
+		if ( ! empty( $target['auto_activate'] ) ) {
+			$activation = self::activate_target( $type, $target['slug'] );
+			if ( is_wp_error( $activation ) ) {
+				// Files are deployed; only activation failed. Keep the new SHA so
+				// the next check does not redeploy in a loop.
+				$target_status['last_error'] = $activation->get_error_message();
+				$target_status['last_message'] .= ' ' . sprintf( __( 'Activation failed: %s', 'wp-git-deployer' ), $activation->get_error_message() );
+			} else {
+				$target_status['last_message'] .= ' ' . $activation;
+			}
+		}
 		self::store_target_status( $type, $target_status );
+	}
+
+	/**
+	 * Activate the just-deployed theme or plugin. Returns a short success note
+	 * or a WP_Error when activation fails.
+	 */
+	private static function activate_target( $type, $slug ) {
+		if ( 'plugin' === $type ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+			$root = defined( 'WP_PLUGIN_DIR' ) ? WP_PLUGIN_DIR : trailingslashit( WP_CONTENT_DIR ) . 'plugins';
+			$folder = trailingslashit( $root ) . $slug;
+			$main_file = self::find_plugin_main_file( $folder );
+			if ( ! $main_file ) {
+				return new WP_Error( 'wpgd_activate_main_file', 'Could not find the plugin main file to activate.' );
+			}
+			$plugin_file = $slug . '/' . $main_file;
+			if ( function_exists( 'is_plugin_active' ) && is_plugin_active( $plugin_file ) ) {
+				return __( 'The plugin was already active.', 'wp-git-deployer' );
+			}
+			if ( ! function_exists( 'activate_plugin' ) ) {
+				return new WP_Error( 'wpgd_activate_unavailable', 'The plugin activation function is unavailable.' );
+			}
+			$activated = activate_plugin( $plugin_file, '', false, false );
+			if ( is_wp_error( $activated ) ) {
+				return new WP_Error( 'wpgd_activate_plugin', 'Could not activate the plugin: ' . $activated->get_error_message() );
+			}
+			return __( 'The plugin was activated.', 'wp-git-deployer' );
+		}
+
+		if ( function_exists( 'get_stylesheet' ) && get_stylesheet() === $slug ) {
+			return __( 'The theme was already active.', 'wp-git-deployer' );
+		}
+		if ( ! function_exists( 'switch_theme' ) ) {
+			return new WP_Error( 'wpgd_activate_unavailable', 'The theme activation function is unavailable.' );
+		}
+		switch_theme( $slug );
+		if ( function_exists( 'get_stylesheet' ) && get_stylesheet() !== $slug ) {
+			return new WP_Error( 'wpgd_activate_theme', 'Could not activate the theme.' );
+		}
+		return __( 'The theme was activated.', 'wp-git-deployer' );
+	}
+
+	/**
+	 * Return the basename of the top-level PHP file with a Plugin Name header,
+	 * or false when the folder has none.
+	 */
+	private static function find_plugin_main_file( $folder ) {
+		$entries = @scandir( $folder );
+		if ( ! is_array( $entries ) ) {
+			return false;
+		}
+		foreach ( $entries as $entry ) {
+			if ( '.' === $entry || '..' === $entry ) {
+				continue;
+			}
+			$file = trailingslashit( $folder ) . $entry;
+			if ( ! is_file( $file ) || is_link( $file ) || 'php' !== strtolower( pathinfo( $file, PATHINFO_EXTENSION ) ) ) {
+				continue;
+			}
+			$header = @file_get_contents( $file, false, null, 0, 65536 );
+			if ( is_string( $header ) && preg_match( '/^[ \t\/*#@]*Plugin Name\s*:/mi', $header ) ) {
+				return $entry;
+			}
+		}
+		return false;
 	}
 
 	private static function acquire_lock() {
@@ -877,6 +975,9 @@ final class WP_Git_Deployer {
 		// download_url() lives in wp-admin/includes/file.php, which is not loaded
 		// during WP-Cron runs. Load it here so scheduled checks can download.
 		require_once ABSPATH . 'wp-admin/includes/file.php';
+		if ( ! function_exists( 'download_url' ) ) {
+			return new WP_Error( 'wpgd_download_unavailable', 'The download function is unavailable. Update WordPress or check that wp-admin/includes/file.php can be loaded.' );
+		}
 		if ( '' === $token ) {
 			$zip_url = 'https://codeload.github.com/' . rawurlencode( $repo['owner'] ) . '/' . rawurlencode( $repo['repo'] ) . '/zip/' . rawurlencode( $sha );
 			return download_url( $zip_url, 120 );

@@ -18,7 +18,7 @@ Configure a GitHub repository and branch for a theme, a plugin, or both. Each ta
 1. Upload wp-git-deployer.zip through Plugins > Add New Plugin > Upload Plugin.
 2. Activate or replace the previous version.
 3. Open Tools > WP Git Deployer, or click Configure beside the plugin.
-4. Set up the Theme target, Plugin target, or both. Enable the target(s), choose an interval, and save.
+4. Set up the Theme target, Plugin target, or both. Enable the target(s), optionally enable auto-activation, choose an interval, and save.
 
 == Private repositories ==
 
