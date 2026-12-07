@@ -1342,15 +1342,10 @@ final class WP_Git_Deployer {
 			}
 		}
 
-		require_once ABSPATH . 'wp-admin/includes/file.php';
-		$copy_result = copy_dir( $source, $stage );
+		$copy_result = self::copy_directory( $source, $stage );
 		if ( is_wp_error( $copy_result ) ) {
 			self::remove_path( $stage );
 			return new WP_Error( 'wpgd_stage_copy', 'Could not copy the ' . $target_label . ' into staging: ' . $copy_result->get_error_message() );
-		}
-		if ( false === $copy_result ) {
-			self::remove_path( $stage );
-			return new WP_Error( 'wpgd_stage_copy', 'Could not copy the ' . $target_label . ' into a staging folder.' );
 		}
 		$stage_check = self::validate_target_folder( $stage, $type );
 		if ( is_wp_error( $stage_check ) ) {
@@ -1399,6 +1394,43 @@ final class WP_Git_Deployer {
 			$cleanup_warning = true;
 		}
 		return array( 'cleanup_warning' => $cleanup_warning );
+	}
+
+	/**
+	 * Recursively copy a directory without relying on WP_Filesystem so
+	 * scheduled (cron) deployments work regardless of FS_METHOD.
+	 */
+	private static function copy_directory( $source, $destination ) {
+		if ( ! is_dir( $source ) ) {
+			return new WP_Error( 'wpgd_copy_source', 'Source directory does not exist.' );
+		}
+		if ( ! wp_mkdir_p( $destination ) ) {
+			return new WP_Error( 'wpgd_copy_mkdir', 'Could not create staging directory.' );
+		}
+		try {
+			$iterator = new RecursiveIteratorIterator(
+				new RecursiveDirectoryIterator( $source, FilesystemIterator::SKIP_DOTS ),
+				RecursiveIteratorIterator::SELF_FIRST
+			);
+			$source_prefix = trailingslashit( $source );
+			foreach ( $iterator as $item ) {
+				$relative = substr( $item->getPathname(), strlen( $source_prefix ) );
+				$target   = trailingslashit( $destination ) . $relative;
+				if ( $item->isLink() ) {
+					return new WP_Error( 'wpgd_copy_symlink', 'Symbolic links are not permitted in deployed packages.' );
+				}
+				if ( $item->isDir() ) {
+					if ( ! wp_mkdir_p( $target ) ) {
+						return new WP_Error( 'wpgd_copy_mkdir', 'Could not create directory: ' . $relative );
+					}
+				} elseif ( ! @copy( $item->getPathname(), $target ) ) {
+					return new WP_Error( 'wpgd_copy_file', 'Could not copy file: ' . $relative );
+				}
+			}
+		} catch ( Exception $e ) {
+			return new WP_Error( 'wpgd_copy_exception', $e->getMessage() );
+		}
+		return true;
 	}
 
 	private static function remove_path( $path ) {
