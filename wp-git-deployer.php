@@ -874,6 +874,9 @@ final class WP_Git_Deployer {
 	}
 
 	private static function download_github_archive( $repo, $sha, $token = '' ) {
+		// download_url() lives in wp-admin/includes/file.php, which is not loaded
+		// during WP-Cron runs. Load it here so scheduled checks can download.
+		require_once ABSPATH . 'wp-admin/includes/file.php';
 		if ( '' === $token ) {
 			$zip_url = 'https://codeload.github.com/' . rawurlencode( $repo['owner'] ) . '/' . rawurlencode( $repo['repo'] ) . '/zip/' . rawurlencode( $sha );
 			return download_url( $zip_url, 120 );
