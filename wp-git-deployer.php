@@ -1052,8 +1052,7 @@ final class WP_Git_Deployer {
 			if ( ! wp_mkdir_p( $extract_dir ) ) {
 				return new WP_Error( 'wpgd_extract', 'Could not create the archive extraction directory.' );
 			}
-			require_once ABSPATH . 'wp-admin/includes/file.php';
-			$unzip_result = unzip_file( $zip_file, $extract_dir );
+			$unzip_result = self::extract_zip_archive( $zip_file, $extract_dir );
 			if ( is_wp_error( $unzip_result ) ) {
 				return new WP_Error( 'wpgd_unzip', 'Could not unpack the GitHub archive: ' . $unzip_result->get_error_message() );
 			}
@@ -1081,6 +1080,31 @@ final class WP_Git_Deployer {
 			self::remove_path( $work_dir );
 			@unlink( $zip_file );
 		}
+	}
+
+	/**
+	 * Extract a validated ZIP archive. Uses ZipArchive directly so scheduled
+	 * checks do not depend on WP_Filesystem (which cannot prompt for FTP
+	 * credentials during WP-Cron and fails with "Could not access filesystem").
+	 * Falls back to WordPress' unzip_file() when ZipArchive is unavailable.
+	 * Callers must run validate_zip_archive() first.
+	 */
+	private static function extract_zip_archive( $zip_file, $extract_dir ) {
+		if ( class_exists( 'ZipArchive' ) ) {
+			$zip = new ZipArchive();
+			$opened = $zip->open( $zip_file );
+			if ( true !== $opened ) {
+				return new WP_Error( 'wpgd_unzip', 'The downloaded GitHub archive is not a valid ZIP file.' );
+			}
+			$extracted = $zip->extractTo( $extract_dir );
+			$zip->close();
+			if ( ! $extracted ) {
+				return new WP_Error( 'wpgd_unzip', 'Could not extract the GitHub archive.' );
+			}
+			return true;
+		}
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		return unzip_file( $zip_file, $extract_dir );
 	}
 
 	private static function validate_zip_archive( $zip_file ) {
@@ -1318,15 +1342,10 @@ final class WP_Git_Deployer {
 			}
 		}
 
-		require_once ABSPATH . 'wp-admin/includes/file.php';
-		$copy_result = copy_dir( $source, $stage );
+		$copy_result = self::copy_directory( $source, $stage );
 		if ( is_wp_error( $copy_result ) ) {
 			self::remove_path( $stage );
 			return new WP_Error( 'wpgd_stage_copy', 'Could not copy the ' . $target_label . ' into staging: ' . $copy_result->get_error_message() );
-		}
-		if ( false === $copy_result ) {
-			self::remove_path( $stage );
-			return new WP_Error( 'wpgd_stage_copy', 'Could not copy the ' . $target_label . ' into a staging folder.' );
 		}
 		$stage_check = self::validate_target_folder( $stage, $type );
 		if ( is_wp_error( $stage_check ) ) {
@@ -1375,6 +1394,43 @@ final class WP_Git_Deployer {
 			$cleanup_warning = true;
 		}
 		return array( 'cleanup_warning' => $cleanup_warning );
+	}
+
+	/**
+	 * Recursively copy a directory without relying on WP_Filesystem so
+	 * scheduled (cron) deployments work regardless of FS_METHOD.
+	 */
+	private static function copy_directory( $source, $destination ) {
+		if ( ! is_dir( $source ) ) {
+			return new WP_Error( 'wpgd_copy_source', 'Source directory does not exist.' );
+		}
+		if ( ! wp_mkdir_p( $destination ) ) {
+			return new WP_Error( 'wpgd_copy_mkdir', 'Could not create staging directory.' );
+		}
+		try {
+			$iterator = new RecursiveIteratorIterator(
+				new RecursiveDirectoryIterator( $source, FilesystemIterator::SKIP_DOTS ),
+				RecursiveIteratorIterator::SELF_FIRST
+			);
+			$source_prefix = trailingslashit( $source );
+			foreach ( $iterator as $item ) {
+				$relative = substr( $item->getPathname(), strlen( $source_prefix ) );
+				$target   = trailingslashit( $destination ) . $relative;
+				if ( $item->isLink() ) {
+					return new WP_Error( 'wpgd_copy_symlink', 'Symbolic links are not permitted in deployed packages.' );
+				}
+				if ( $item->isDir() ) {
+					if ( ! wp_mkdir_p( $target ) ) {
+						return new WP_Error( 'wpgd_copy_mkdir', 'Could not create directory: ' . $relative );
+					}
+				} elseif ( ! @copy( $item->getPathname(), $target ) ) {
+					return new WP_Error( 'wpgd_copy_file', 'Could not copy file: ' . $relative );
+				}
+			}
+		} catch ( Exception $e ) {
+			return new WP_Error( 'wpgd_copy_exception', $e->getMessage() );
+		}
+		return true;
 	}
 
 	private static function remove_path( $path ) {
