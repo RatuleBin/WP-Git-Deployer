@@ -1052,8 +1052,7 @@ final class WP_Git_Deployer {
 			if ( ! wp_mkdir_p( $extract_dir ) ) {
 				return new WP_Error( 'wpgd_extract', 'Could not create the archive extraction directory.' );
 			}
-			require_once ABSPATH . 'wp-admin/includes/file.php';
-			$unzip_result = unzip_file( $zip_file, $extract_dir );
+			$unzip_result = self::extract_zip_archive( $zip_file, $extract_dir );
 			if ( is_wp_error( $unzip_result ) ) {
 				return new WP_Error( 'wpgd_unzip', 'Could not unpack the GitHub archive: ' . $unzip_result->get_error_message() );
 			}
@@ -1081,6 +1080,31 @@ final class WP_Git_Deployer {
 			self::remove_path( $work_dir );
 			@unlink( $zip_file );
 		}
+	}
+
+	/**
+	 * Extract a validated ZIP archive. Uses ZipArchive directly so scheduled
+	 * checks do not depend on WP_Filesystem (which cannot prompt for FTP
+	 * credentials during WP-Cron and fails with "Could not access filesystem").
+	 * Falls back to WordPress' unzip_file() when ZipArchive is unavailable.
+	 * Callers must run validate_zip_archive() first.
+	 */
+	private static function extract_zip_archive( $zip_file, $extract_dir ) {
+		if ( class_exists( 'ZipArchive' ) ) {
+			$zip = new ZipArchive();
+			$opened = $zip->open( $zip_file );
+			if ( true !== $opened ) {
+				return new WP_Error( 'wpgd_unzip', 'The downloaded GitHub archive is not a valid ZIP file.' );
+			}
+			$extracted = $zip->extractTo( $extract_dir );
+			$zip->close();
+			if ( ! $extracted ) {
+				return new WP_Error( 'wpgd_unzip', 'Could not extract the GitHub archive.' );
+			}
+			return true;
+		}
+		require_once ABSPATH . 'wp-admin/includes/file.php';
+		return unzip_file( $zip_file, $extract_dir );
 	}
 
 	private static function validate_zip_archive( $zip_file ) {
