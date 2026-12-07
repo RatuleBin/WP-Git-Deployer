@@ -10,7 +10,7 @@ The plugin polls GitHub on a WordPress scheduled task. When a branch commit chan
 2. Activate or replace the earlier version of the plugin.
 3. Open **Tools → WP Git Deployer**, or use the **Configure** link beside the plugin in the Plugins list.
 4. Fill in the Theme and/or Plugin card. Each target has its own GitHub URL, branch, optional source subfolder, destination folder, and token.
-5. Check **Automatically deploy this theme/plugin** for each target you want enabled.
+5. Check **Automatically deploy this theme/plugin** for each target you want enabled. Optionally also check **Automatically activate this theme/plugin after deployment** to switch to the theme or activate the plugin right after its files are installed.
 6. Choose the shared check interval and save once.
 
 A theme can live at the repository root or in a subfolder. A plugin source folder must contain a top-level PHP file with a WordPress `Plugin Name:` header. Leaving a destination folder blank uses the repository name.
