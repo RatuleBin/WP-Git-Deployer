@@ -36,6 +36,7 @@ final class WP_Git_Deployer {
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_admin_assets' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( __CLASS__, 'add_plugin_action_links' ) );
 		add_action( 'admin_post_wp_git_deployer_save_settings', array( __CLASS__, 'save_settings' ) );
+		add_action( 'admin_post_wp_git_deployer_run_now', array( __CLASS__, 'run_now' ) );
 		add_action( 'init', array( __CLASS__, 'ensure_schedule' ), 20 );
 		add_action( self::CRON_HOOK, array( __CLASS__, 'run_automatic_check' ) );
 	}
@@ -84,6 +85,8 @@ final class WP_Git_Deployer {
 			'plugin_enabled'       => 0,
 			'auto_activate'        => 0,
 			'plugin_auto_activate' => 0,
+			'auto_clear_cache'     => 1,
+			'extra_plugins'        => array(),
 			'interval_minutes'     => 5,
 			'interval_seconds'     => 300,
 		);
@@ -223,12 +226,26 @@ final class WP_Git_Deployer {
 				return true;
 			}
 		}
+		if ( ! empty( $settings['extra_plugins'] ) && is_array( $settings['extra_plugins'] ) ) {
+			foreach ( $settings['extra_plugins'] as $extra ) {
+				if ( ! empty( $extra['enabled'] ) && self::target_is_configured( $extra ) ) {
+					return true;
+				}
+			}
+		}
 		return false;
 	}
 
-	private static function store_target_status( $type, $target_status ) {
+	private static function store_target_status( $type, $target_status, $extra_id = '' ) {
 		$status = self::status();
-		$status[ $type ] = $target_status;
+		if ( '' !== $extra_id ) {
+			if ( ! isset( $status['extra_plugins'] ) || ! is_array( $status['extra_plugins'] ) ) {
+				$status['extra_plugins'] = array();
+			}
+			$status['extra_plugins'][ $extra_id ] = $target_status;
+		} else {
+			$status[ $type ] = $target_status;
+		}
 		update_option( self::STATUS_KEY, $status, false );
 	}
 
@@ -289,6 +306,7 @@ final class WP_Git_Deployer {
 			'bad_plugin_subdir' => array( 'error', __( 'The plugin source folder must be a safe relative path.', 'wp-git-deployer' ) ),
 			'bad_token'         => array( 'error', __( 'The token format is invalid. Use a GitHub personal access token with letters, numbers, and underscores.', 'wp-git-deployer' ) ),
 			'bad_interval'      => array( 'error', __( 'Choose one of the available check intervals.', 'wp-git-deployer' ) ),
+			'ran_now'           => array( 'success', __( 'Manual check completed. See the target status cards below for details.', 'wp-git-deployer' ) ),
 			'controller_target' => array( 'error', __( 'The auto-deployer cannot replace its own plugin folder. Choose a different plugin destination folder.', 'wp-git-deployer' ) ),
 		);
 		$badge_class   = $any_active ? 'is-on' : 'is-off';
@@ -353,6 +371,19 @@ final class WP_Git_Deployer {
 						<?php wp_nonce_field( 'wp_git_deployer_save_settings' ); ?>
 						<?php self::render_target_card( 'theme', $settings, $status['theme'] ); ?>
 						<?php self::render_target_card( 'plugin', $settings, $status['plugin'] ); ?>
+						<div id="wpgd-extra-plugins">
+							<?php
+							if ( ! empty( $settings['extra_plugins'] ) && is_array( $settings['extra_plugins'] ) ) :
+								foreach ( $settings['extra_plugins'] as $extra_id => $extra_plugin ) :
+									$extra_status = isset( $status['extra_plugins'][ $extra_id ] ) && is_array( $status['extra_plugins'][ $extra_id ] ) ? $status['extra_plugins'][ $extra_id ] : self::default_target_status();
+									self::render_extra_plugin_card( $extra_id, $extra_plugin, $extra_status );
+								endforeach;
+							endif;
+							?>
+						</div>
+						<div class="wpgd-add-plugin-wrap">
+							<button type="button" class="button button-secondary wpgd-add-plugin-btn" id="wpgd-add-plugin-btn"><?php esc_html_e( '+ Add another plugin', 'wp-git-deployer' ); ?></button>
+						</div>
 
 						<section class="wpgd-card">
 							<div class="wpgd-section-heading">
@@ -371,10 +402,17 @@ final class WP_Git_Deployer {
 								</div>
 								<p class="wpgd-cron-note"><?php esc_html_e( 'WordPress-Cron runs when your site receives visits, so a quiet site may check late. For a true every-5-seconds check, ask your host to call wp-cron.php every 5 seconds. Frequent checks use more GitHub API quota.', 'wp-git-deployer' ); ?></p>
 							</div>
+							<div class="wpgd-field">
+								<label class="wpgd-checkbox">
+									<input type="checkbox" name="wpgd_auto_clear_cache" value="1" <?php checked( ! empty( $settings['auto_clear_cache'] ) ); ?>>
+									<span><?php esc_html_e( 'Automatically clear WordPress &amp; plugin caches after each deployment', 'wp-git-deployer' ); ?></span>
+								</label>
+							</div>
 						</section>
 
 						<div class="wpgd-actions">
 							<button type="submit" class="button button-primary button-hero wpgd-save"><?php esc_html_e( 'Save settings', 'wp-git-deployer' ); ?></button>
+							<a href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=wp_git_deployer_run_now' ), 'wp_git_deployer_run_now' ) ); ?>" class="button button-secondary button-hero wpgd-run-now"><?php esc_html_e( 'Check &amp; Deploy Now', 'wp-git-deployer' ); ?></a>
 							<span class="wpgd-save-note"><?php esc_html_e( 'Set up a theme, a plugin, or both. Once saved, new commits deploy without another click.', 'wp-git-deployer' ); ?></span>
 						</div>
 					</form>
@@ -401,6 +439,72 @@ final class WP_Git_Deployer {
 				</aside>
 			</div>
 		</div>
+		<?php
+	}
+
+	private static function render_extra_plugin_card( $extra_id, $extra_plugin, $target_status ) {
+		$prefix       = 'wpgd_extra_plugins[' . esc_attr( $extra_id ) . ']';
+		$enabled      = ! empty( $extra_plugin['enabled'] );
+		$auto_act     = ! empty( $extra_plugin['auto_activate'] );
+		$repo_url     = isset( $extra_plugin['repo_url'] ) ? $extra_plugin['repo_url'] : '';
+		$branch       = isset( $extra_plugin['branch'] ) ? $extra_plugin['branch'] : 'main';
+		$slug         = isset( $extra_plugin['slug'] ) ? $extra_plugin['slug'] : '';
+		$repo_subdir  = isset( $extra_plugin['repo_subdir'] ) ? $extra_plugin['repo_subdir'] : '';
+		$has_token    = ! empty( $extra_plugin['github_token'] );
+		?>
+		<section class="wpgd-card wpgd-extra-plugin-card" data-extra-id="<?php echo esc_attr( $extra_id ); ?>">
+			<div class="wpgd-section-heading">
+				<span class="wpgd-step-number">+</span>
+				<div class="wpgd-target-heading-copy">
+					<h2><?php esc_html_e( 'Additional plugin', 'wp-git-deployer' ); ?></h2>
+					<p><?php esc_html_e( 'Deploy another WordPress plugin from its own GitHub repository.', 'wp-git-deployer' ); ?></p>
+				</div>
+				<button type="button" class="button-link-delete wpgd-remove-plugin-btn"><?php esc_html_e( 'Remove', 'wp-git-deployer' ); ?></button>
+			</div>
+			<label class="wpgd-auto-row">
+				<input type="checkbox" name="<?php echo $prefix; ?>[enabled]" value="1" <?php checked( $enabled ); ?>>
+				<span>
+					<strong><?php esc_html_e( 'Enable automatic deployment for this plugin', 'wp-git-deployer' ); ?></strong>
+					<span><?php esc_html_e( 'When enabled, new commits on this repository branch deploy automatically.', 'wp-git-deployer' ); ?></span>
+				</span>
+			</label>
+			<div class="wpgd-field-grid">
+				<div class="wpgd-field">
+					<label class="wpgd-label"><?php esc_html_e( 'GitHub repository URL', 'wp-git-deployer' ); ?> <span class="wpgd-required"><?php esc_html_e( 'Required', 'wp-git-deployer' ); ?></span></label>
+					<input type="url" class="wpgd-control" name="<?php echo $prefix; ?>[repo_url]" value="<?php echo esc_attr( $repo_url ); ?>" placeholder="https://github.com/owner/plugin-repo">
+				</div>
+				<div class="wpgd-field">
+					<label class="wpgd-label"><?php esc_html_e( 'Branch', 'wp-git-deployer' ); ?> <span class="wpgd-required"><?php esc_html_e( 'Required', 'wp-git-deployer' ); ?></span></label>
+					<input type="text" class="wpgd-control" name="<?php echo $prefix; ?>[branch]" value="<?php echo esc_attr( $branch ); ?>" placeholder="main">
+				</div>
+				<div class="wpgd-field">
+					<label class="wpgd-label"><?php esc_html_e( 'Plugin folder name', 'wp-git-deployer' ); ?> <span class="wpgd-optional"><?php esc_html_e( 'Optional', 'wp-git-deployer' ); ?></span></label>
+					<input type="text" class="wpgd-control" name="<?php echo $prefix; ?>[slug]" value="<?php echo esc_attr( $slug ); ?>" placeholder="my-plugin">
+				</div>
+				<div class="wpgd-field">
+					<label class="wpgd-label"><?php esc_html_e( 'Subfolder inside repository', 'wp-git-deployer' ); ?> <span class="wpgd-optional"><?php esc_html_e( 'Optional', 'wp-git-deployer' ); ?></span></label>
+					<input type="text" class="wpgd-control" name="<?php echo $prefix; ?>[repo_subdir]" value="<?php echo esc_attr( $repo_subdir ); ?>" placeholder="src/plugin">
+				</div>
+			</div>
+			<div class="wpgd-field wpgd-field-full">
+				<label class="wpgd-label"><?php esc_html_e( 'GitHub token (for private repos)', 'wp-git-deployer' ); ?> <span class="wpgd-optional"><?php esc_html_e( 'Optional', 'wp-git-deployer' ); ?></span></label>
+				<input type="password" class="wpgd-control" name="<?php echo $prefix; ?>[github_token]" value="" placeholder="<?php echo $has_token ? esc_attr__( 'Token saved — leave blank to keep', 'wp-git-deployer' ) : esc_attr__( 'ghp_... or github_pat_...', 'wp-git-deployer' ); ?>" autocomplete="new-password">
+			</div>
+			<label class="wpgd-checkbox" style="margin-top:10px;">
+				<input type="checkbox" name="<?php echo $prefix; ?>[auto_activate]" value="1" <?php checked( $auto_act ); ?>>
+				<span><?php esc_html_e( 'Automatically activate after deployment', 'wp-git-deployer' ); ?></span>
+			</label>
+			<?php if ( ! empty( $target_status['last_message'] ) || ! empty( $target_status['last_error'] ) ) : ?>
+				<div class="wpgd-target-result">
+					<?php if ( ! empty( $target_status['last_message'] ) ) : ?>
+						<strong><?php esc_html_e( 'Latest:', 'wp-git-deployer' ); ?></strong> <?php echo esc_html( $target_status['last_message'] ); ?>
+					<?php endif; ?>
+					<?php if ( ! empty( $target_status['last_error'] ) ) : ?>
+						<p class="wpgd-activity-error"><?php echo esc_html( $target_status['last_error'] ); ?></p>
+					<?php endif; ?>
+				</div>
+			<?php endif; ?>
+		</section>
 		<?php
 	}
 
@@ -545,6 +649,15 @@ final class WP_Git_Deployer {
 		return wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $timestamp );
 	}
 
+	public static function run_now() {
+		if ( ! current_user_can( 'manage_options' ) ) {
+			wp_die( esc_html__( 'You do not have permission to run deployments.', 'wp-git-deployer' ) );
+		}
+		check_admin_referer( 'wp_git_deployer_run_now' );
+		self::run_automatic_check();
+		self::redirect_with_notice( 'ran_now' );
+	}
+
 	public static function save_settings() {
 		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_die( esc_html__( 'You do not have permission to change these settings.', 'wp-git-deployer' ) );
@@ -580,6 +693,7 @@ final class WP_Git_Deployer {
 		$new_settings['theme_slug']          = $theme_input['slug'];
 		$new_settings['auto_enabled']        = $theme_input['enabled'] ? 1 : 0;
 		$new_settings['auto_activate']       = ! empty( $theme_input['auto_activate'] ) ? 1 : 0;
+		$new_settings['auto_clear_cache']    = ! empty( $_POST['wpgd_auto_clear_cache'] ) ? 1 : 0;
 		$new_settings['plugin_repo_url']     = $plugin_input['repo_url'];
 		$new_settings['plugin_github_token'] = $plugin_input['github_token'];
 		$new_settings['plugin_branch']       = $plugin_input['branch'];
@@ -587,6 +701,44 @@ final class WP_Git_Deployer {
 		$new_settings['plugin_slug']         = $plugin_input['slug'];
 		$new_settings['plugin_enabled']      = $plugin_input['enabled'] ? 1 : 0;
 		$new_settings['plugin_auto_activate'] = ! empty( $plugin_input['auto_activate'] ) ? 1 : 0;
+
+		$extra_plugins = array();
+		if ( ! empty( $_POST['wpgd_extra_plugins'] ) && is_array( $_POST['wpgd_extra_plugins'] ) ) {
+			$old_extras = isset( $old_settings['extra_plugins'] ) && is_array( $old_settings['extra_plugins'] ) ? $old_settings['extra_plugins'] : array();
+			foreach ( wp_unslash( $_POST['wpgd_extra_plugins'] ) as $raw_id => $raw_item ) {
+				if ( ! is_array( $raw_item ) ) {
+					continue;
+				}
+				$extra_id = preg_replace( '/[^a-zA-Z0-9_-]/', '', (string) $raw_id );
+				if ( '' === $extra_id ) {
+					continue;
+				}
+				$repo_url = isset( $raw_item['repo_url'] ) ? esc_url_raw( trim( (string) $raw_item['repo_url'] ) ) : '';
+				$branch   = isset( $raw_item['branch'] ) ? sanitize_text_field( trim( (string) $raw_item['branch'] ) ) : 'main';
+				if ( '' === $branch ) {
+					$branch = 'main';
+				}
+				$slug        = isset( $raw_item['slug'] ) ? sanitize_title( trim( (string) $raw_item['slug'] ) ) : '';
+				$repo_subdir = isset( $raw_item['repo_subdir'] ) ? trim( sanitize_text_field( (string) $raw_item['repo_subdir'] ), "/ \t\n\r\0\x0B" ) : '';
+				$token_input = isset( $raw_item['github_token'] ) ? trim( (string) $raw_item['github_token'] ) : '';
+				$prev_token  = isset( $old_extras[ $extra_id ]['github_token'] ) ? $old_extras[ $extra_id ]['github_token'] : '';
+				$token       = '' !== $token_input ? sanitize_text_field( $token_input ) : $prev_token;
+
+				if ( '' === $repo_url && empty( $raw_item['enabled'] ) ) {
+					continue;
+				}
+				$extra_plugins[ $extra_id ] = array(
+					'repo_url'      => $repo_url,
+					'branch'        => $branch,
+					'slug'          => $slug,
+					'repo_subdir'   => $repo_subdir,
+					'github_token'  => $token,
+					'enabled'       => ! empty( $raw_item['enabled'] ) ? 1 : 0,
+					'auto_activate' => ! empty( $raw_item['auto_activate'] ) ? 1 : 0,
+				);
+			}
+		}
+		$new_settings['extra_plugins'] = $extra_plugins;
 		$new_settings['interval_seconds']    = $interval;
 		// Keep the legacy minutes key in sync for older versions / downgrades.
 		$new_settings['interval_minutes']    = $interval >= MINUTE_IN_SECONDS ? (int) ( $interval / MINUTE_IN_SECONDS ) : 1;
@@ -792,15 +944,31 @@ final class WP_Git_Deployer {
 					}
 				}
 			}
+			if ( ! empty( $settings['extra_plugins'] ) && is_array( $settings['extra_plugins'] ) ) {
+				foreach ( $settings['extra_plugins'] as $extra_id => $extra_target ) {
+					if ( ! empty( $extra_target['enabled'] ) && self::target_is_configured( $extra_target ) ) {
+						try {
+							self::run_target_check( 'plugin', $extra_target, (string) $extra_id );
+						} catch ( Throwable $error ) {
+							self::record_target_error( 'plugin', 'Deployment check failed unexpectedly: ' . $error->getMessage(), (string) $extra_id );
+						}
+					}
+				}
+			}
 		} finally {
 			delete_option( self::LOCK_KEY );
 		}
 	}
 
-	private static function run_target_check( $type, $target ) {
-		$target_status                 = self::status()[ $type ];
+	private static function run_target_check( $type, $target, $extra_id = '' ) {
+		$all_status = self::status();
+		if ( '' !== $extra_id ) {
+			$target_status = isset( $all_status['extra_plugins'][ $extra_id ] ) && is_array( $all_status['extra_plugins'][ $extra_id ] ) ? $all_status['extra_plugins'][ $extra_id ] : self::default_target_status();
+		} else {
+			$target_status = $all_status[ $type ];
+		}
 		$target_status['last_checked'] = time();
-		self::store_target_status( $type, $target_status );
+		self::store_target_status( $type, $target_status, $extra_id );
 
 		$repo = self::parse_github_repo( $target['repo_url'] );
 		if ( ! $repo || ! self::valid_branch( $target['branch'] ) ) {
@@ -821,13 +989,13 @@ final class WP_Git_Deployer {
 		if ( hash_equals( (string) $target_status['last_config_hash'], $config_hash ) && hash_equals( (string) $target_status['last_deployed_sha'], $sha ) ) {
 			$target_status['last_error']   = '';
 			$target_status['last_message'] = sprintf( __( 'No new commits on %s.', 'wp-git-deployer' ), $target['branch'] );
-			self::store_target_status( $type, $target_status );
+			self::store_target_status( $type, $target_status, $extra_id );
 			return;
 		}
 
 		$result = self::deploy_commit( $type, $target, $repo, $sha );
 		if ( is_wp_error( $result ) ) {
-			self::record_target_error( $type, $result->get_error_message() );
+			self::record_target_error( $type, $result->get_error_message(), $extra_id );
 			return;
 		}
 
@@ -850,7 +1018,67 @@ final class WP_Git_Deployer {
 				$target_status['last_message'] .= ' ' . $activation;
 			}
 		}
-		self::store_target_status( $type, $target_status );
+		$settings = self::settings();
+		if ( ! empty( $settings['auto_clear_cache'] ) ) {
+			self::clear_caches();
+			$target_status['last_message'] .= ' ' . __( 'Caches cleared.', 'wp-git-deployer' );
+		}
+		self::store_target_status( $type, $target_status, $extra_id );
+	}
+
+	/**
+	 * Clear WordPress object cache, rewrite rules, and popular page/asset caches
+	 * after a deployment so visitors immediately see the updated theme or plugin.
+	 */
+	private static function clear_caches() {
+		if ( function_exists( 'wp_cache_flush' ) ) {
+			wp_cache_flush();
+		}
+		if ( function_exists( 'flush_rewrite_rules' ) ) {
+			flush_rewrite_rules( false );
+		}
+		// WP Super Cache.
+		if ( function_exists( 'wp_cache_clear_cache' ) ) {
+			wp_cache_clear_cache();
+		}
+		// W3 Total Cache.
+		if ( function_exists( 'w3tc_flush_all' ) ) {
+			w3tc_flush_all();
+		}
+		// WP Rocket.
+		if ( function_exists( 'rocket_clean_domain' ) ) {
+			rocket_clean_domain();
+		}
+		// LiteSpeed Cache.
+		if ( class_exists( 'LiteSpeed_Cache_API' ) && method_exists( 'LiteSpeed_Cache_API', 'purge_all' ) ) {
+			LiteSpeed_Cache_API::purge_all();
+		} elseif ( has_action( 'litespeed_purge_all' ) ) {
+			do_action( 'litespeed_purge_all' );
+		}
+		// WP Fastest Cache.
+		if ( function_exists( 'wpfc_clear_all_cache' ) ) {
+			wpfc_clear_all_cache( true );
+		}
+		// Autoptimize.
+		if ( class_exists( 'autoptimizeCache' ) && method_exists( 'autoptimizeCache', 'clearall' ) ) {
+			autoptimizeCache::clearall();
+		}
+		// SiteGround Optimizer.
+		if ( function_exists( 'sg_cachepress_purge_cache' ) ) {
+			sg_cachepress_purge_cache();
+		}
+		// Breeze (Cloudways).
+		if ( has_action( 'breeze_clear_all_cache' ) ) {
+			do_action( 'breeze_clear_all_cache' );
+		}
+		// Elementor CSS cache.
+		if ( class_exists( '\Elementor\Plugin' ) && isset( \Elementor\Plugin::$instance->files_manager ) ) {
+			\Elementor\Plugin::$instance->files_manager->clear_cache();
+		}
+		/**
+		 * Fires after WP Git Deployer clears caches following a deployment.
+		 */
+		do_action( 'wp_git_deployer_caches_cleared' );
 	}
 
 	/**
@@ -931,11 +1159,16 @@ final class WP_Git_Deployer {
 		return false;
 	}
 
-	private static function record_target_error( $type, $message ) {
-		$status                 = self::status()[ $type ];
+	private static function record_target_error( $type, $message, $extra_id = '' ) {
+		$all_status = self::status();
+		if ( '' !== $extra_id ) {
+			$status = isset( $all_status['extra_plugins'][ $extra_id ] ) && is_array( $all_status['extra_plugins'][ $extra_id ] ) ? $all_status['extra_plugins'][ $extra_id ] : self::default_target_status();
+		} else {
+			$status = $all_status[ $type ];
+		}
 		$status['last_error']   = substr( wp_strip_all_tags( (string) $message ), 0, 600 );
 		$status['last_message'] = __( 'Automatic deployment did not complete.', 'wp-git-deployer' );
-		self::store_target_status( $type, $status );
+		self::store_target_status( $type, $status, $extra_id );
 	}
 
 	private static function fetch_latest_commit( $repo, $branch, $token = '' ) {
