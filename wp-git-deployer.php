@@ -267,7 +267,7 @@ final class WP_Git_Deployer {
 		if ( ! is_admin() || ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
-		if ( isset( $_GET['page'] ) && 'github-theme-auto-deploy' === $_GET['page'] ) {
+		if ( isset( $_GET['page'] ) && in_array( $_GET['page'], array( 'ghad-github-theme-auto-deploy', 'github-theme-auto-deploy' ), true ) ) {
 			wp_safe_redirect( add_query_arg( 'page', self::ADMIN_PAGE, admin_url( 'tools.php' ) ) );
 			exit;
 		}
