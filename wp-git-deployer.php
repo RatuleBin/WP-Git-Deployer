@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Git Deployer
  * Description: Automatically deploys a WordPress theme and plugin from public or private GitHub repository branches using scheduled checks.
- * Version: 2.0.1
+ * Version: 2.0.2
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: Site Administrator
@@ -297,18 +297,20 @@ final class WP_Git_Deployer {
 			return;
 		}
 		if ( isset( $_GET['page'] ) && in_array( $_GET['page'], array( 'ghad-github-theme-auto-deploy', 'github-theme-auto-deploy' ), true ) ) {
-			wp_safe_redirect( add_query_arg( 'page', self::ADMIN_PAGE, admin_url( 'tools.php' ) ) );
+			wp_safe_redirect( add_query_arg( 'page', self::ADMIN_PAGE, admin_url( 'admin.php' ) ) );
 			exit;
 		}
 	}
 
 	public static function add_admin_page() {
-		add_management_page(
+		add_menu_page(
 			__( 'WP Git Deployer', 'wp-git-deployer' ),
 			__( 'WP Git Deployer', 'wp-git-deployer' ),
 			'manage_options',
 			self::ADMIN_PAGE,
-			array( __CLASS__, 'render_admin_page' )
+			array( __CLASS__, 'render_admin_page' ),
+			'dashicons-update',
+			80
 		);
 		foreach ( array( 'ghad-github-theme-auto-deploy', 'github-theme-auto-deploy' ) as $legacy_slug ) {
 			add_submenu_page(
@@ -323,7 +325,7 @@ final class WP_Git_Deployer {
 	}
 
 	public static function enqueue_admin_assets( $hook_suffix ) {
-		if ( 'tools_page_' . self::ADMIN_PAGE !== $hook_suffix ) {
+		if ( ! in_array( $hook_suffix, array( 'toplevel_page_' . self::ADMIN_PAGE, 'tools_page_' . self::ADMIN_PAGE ), true ) ) {
 			return;
 		}
 		wp_enqueue_style( 'wpgd-admin', plugins_url( 'assets/admin.css', __FILE__ ), array(), self::VERSION );
@@ -331,7 +333,7 @@ final class WP_Git_Deployer {
 	}
 
 	public static function add_plugin_action_links( $links ) {
-		$url = add_query_arg( 'page', self::ADMIN_PAGE, admin_url( 'tools.php' ) );
+		$url = add_query_arg( 'page', self::ADMIN_PAGE, admin_url( 'admin.php' ) );
 		array_unshift( $links, '<a href="' . esc_url( $url ) . '">' . esc_html__( 'Configure', 'wp-git-deployer' ) . '</a>' );
 		return $links;
 	}
@@ -954,7 +956,7 @@ final class WP_Git_Deployer {
 				'page'        => self::ADMIN_PAGE,
 				'wp_git_deployer_notice' => $notice,
 			),
-			admin_url( 'tools.php' )
+			admin_url( 'admin.php' )
 		);
 		wp_safe_redirect( $url );
 		exit;
