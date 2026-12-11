@@ -34,6 +34,7 @@ final class WP_Git_Deployer {
 		add_filter( 'cron_schedules', array( __CLASS__, 'add_cron_schedules' ) );
 		add_action( 'admin_menu', array( __CLASS__, 'add_admin_page' ) );
 		add_action( 'admin_init', array( __CLASS__, 'redirect_legacy_admin_page' ) );
+		add_action( 'admin_init', array( __CLASS__, 'cleanup_legacy_plugin' ) );
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_admin_assets' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( __CLASS__, 'add_plugin_action_links' ) );
 		add_action( 'admin_post_wp_git_deployer_save_settings', array( __CLASS__, 'save_settings' ) );
@@ -55,11 +56,12 @@ final class WP_Git_Deployer {
 	 * Deactivate and remove any older "GitHub Theme Auto Deploy" installation
 	 * so it cannot conflict with WP Git Deployer.
 	 */
-	private static function cleanup_legacy_plugin() {
+	public static function cleanup_legacy_plugin() {
 		require_once ABSPATH . 'wp-admin/includes/plugin.php';
 		$current_plugin = plugin_basename( __FILE__ );
 		$all_plugins    = function_exists( 'get_plugins' ) ? get_plugins() : array();
 		$plugins_dir    = defined( 'WP_PLUGIN_DIR' ) ? WP_PLUGIN_DIR : trailingslashit( WP_CONTENT_DIR ) . 'plugins';
+		$removed        = false;
 
 		foreach ( $all_plugins as $plugin_file => $plugin_data ) {
 			if ( $plugin_file === $current_plugin ) {
@@ -74,8 +76,12 @@ final class WP_Git_Deployer {
 				$legacy_dir = trailingslashit( $plugins_dir ) . dirname( $plugin_file );
 				if ( '.' !== dirname( $plugin_file ) && is_dir( $legacy_dir ) && realpath( $legacy_dir ) !== realpath( dirname( __FILE__ ) ) ) {
 					self::remove_path( $legacy_dir );
+					$removed = true;
 				}
 			}
+		}
+		if ( $removed && function_exists( 'wp_clean_plugins_cache' ) ) {
+			wp_clean_plugins_cache( true );
 		}
 	}
 
