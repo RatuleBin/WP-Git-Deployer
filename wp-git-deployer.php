@@ -267,7 +267,7 @@ final class WP_Git_Deployer {
 		if ( ! is_admin() || ! current_user_can( 'manage_options' ) ) {
 			return;
 		}
-		if ( isset( $_GET['page'] ) && 'github-theme-auto-deploy' === $_GET['page'] ) {
+		if ( isset( $_GET['page'] ) && in_array( $_GET['page'], array( 'ghad-github-theme-auto-deploy', 'github-theme-auto-deploy' ), true ) ) {
 			wp_safe_redirect( add_query_arg( 'page', self::ADMIN_PAGE, admin_url( 'tools.php' ) ) );
 			exit;
 		}
@@ -281,6 +281,16 @@ final class WP_Git_Deployer {
 			self::ADMIN_PAGE,
 			array( __CLASS__, 'render_admin_page' )
 		);
+		foreach ( array( 'ghad-github-theme-auto-deploy', 'github-theme-auto-deploy' ) as $legacy_slug ) {
+			add_management_page(
+				__( 'WP Git Deployer', 'wp-git-deployer' ),
+				__( 'WP Git Deployer', 'wp-git-deployer' ),
+				'manage_options',
+				$legacy_slug,
+				array( __CLASS__, 'render_admin_page' )
+			);
+			remove_submenu_page( 'tools.php', $legacy_slug );
+		}
 	}
 
 	public static function enqueue_admin_assets( $hook_suffix ) {
