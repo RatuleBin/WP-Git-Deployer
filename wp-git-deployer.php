@@ -2,7 +2,7 @@
 /**
  * Plugin Name: WP Git Deployer
  * Description: Automatically deploys a WordPress theme and plugin from public or private GitHub repository branches using scheduled checks.
- * Version: 2.0.0
+ * Version: 2.0.1
  * Requires at least: 6.0
  * Requires PHP: 7.4
  * Author: Site Administrator
