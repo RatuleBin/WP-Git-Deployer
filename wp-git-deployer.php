@@ -33,6 +33,7 @@ final class WP_Git_Deployer {
 	public static function init() {
 		add_filter( 'cron_schedules', array( __CLASS__, 'add_cron_schedules' ) );
 		add_action( 'admin_menu', array( __CLASS__, 'add_admin_page' ) );
+		add_action( 'admin_init', array( __CLASS__, 'redirect_legacy_admin_page' ) );
 		add_action( 'admin_enqueue_scripts', array( __CLASS__, 'enqueue_admin_assets' ) );
 		add_filter( 'plugin_action_links_' . plugin_basename( __FILE__ ), array( __CLASS__, 'add_plugin_action_links' ) );
 		add_action( 'admin_post_wp_git_deployer_save_settings', array( __CLASS__, 'save_settings' ) );
@@ -258,6 +259,16 @@ final class WP_Git_Deployer {
 			);
 		}
 		return $schedules;
+	}
+
+	public static function redirect_legacy_admin_page() {
+		if ( ! is_admin() || ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+		if ( isset( $_GET['page'] ) && 'github-theme-auto-deploy' === $_GET['page'] ) {
+			wp_safe_redirect( add_query_arg( 'page', self::ADMIN_PAGE, admin_url( 'tools.php' ) ) );
+			exit;
+		}
 	}
 
 	public static function add_admin_page() {
