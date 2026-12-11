@@ -84,6 +84,8 @@
 .wpgd-add-plugin-btn { border-radius:8px !important; font-weight:600 !important; }
 .wpgd-remove-plugin-btn { margin-left:auto; font-size:12px; font-weight:600; cursor:pointer; }
 .wpgd-extra-plugin-card { border-left:3px solid var(--wpgd-blue); }
+.wpgd-webhook-card { border-left:3px solid var(--wpgd-green); background:linear-gradient(180deg,#ffffff 0%,#f9fefb 100%); }
+.wpgd-mono { font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace; font-size:12px !important; background:#f8fafc !important; }
 .wpgd-save-note { color:var(--wpgd-muted); font-size:12px; line-height:1.5; }
 .wpgd-target-result { margin-top:15px; padding:11px 13px; border:1px solid #e7edf2; border-radius:7px; background:#fafcfd; color:#536171; font-size:12px; line-height:1.55; }
 .wpgd-target-result > strong { color:#27364b; }
