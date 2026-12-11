@@ -45,9 +45,38 @@ final class WP_Git_Deployer {
 
 	public static function activate() {
 		self::migrate_legacy_options();
+		self::cleanup_legacy_plugin();
 		add_option( self::SETTINGS_KEY, self::default_settings(), '', false );
 		add_option( self::STATUS_KEY, self::default_status(), '', false );
 		wp_clear_scheduled_hook( self::LEGACY_CRON_HOOK );
+	}
+
+	/**
+	 * Deactivate and remove any older "GitHub Theme Auto Deploy" installation
+	 * so it cannot conflict with WP Git Deployer.
+	 */
+	private static function cleanup_legacy_plugin() {
+		require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		$current_plugin = plugin_basename( __FILE__ );
+		$all_plugins    = function_exists( 'get_plugins' ) ? get_plugins() : array();
+		$plugins_dir    = defined( 'WP_PLUGIN_DIR' ) ? WP_PLUGIN_DIR : trailingslashit( WP_CONTENT_DIR ) . 'plugins';
+
+		foreach ( $all_plugins as $plugin_file => $plugin_data ) {
+			if ( $plugin_file === $current_plugin ) {
+				continue;
+			}
+			$is_legacy_file = ( false !== strpos( $plugin_file, 'github-theme-auto-deploy.php' ) );
+			$is_legacy_name = isset( $plugin_data['Name'] ) && false !== stripos( $plugin_data['Name'], 'GitHub Theme' ) && false !== stripos( $plugin_data['Name'], 'Auto Deploy' );
+			if ( $is_legacy_file || $is_legacy_name ) {
+				if ( function_exists( 'is_plugin_active' ) && is_plugin_active( $plugin_file ) ) {
+					deactivate_plugins( $plugin_file, true );
+				}
+				$legacy_dir = trailingslashit( $plugins_dir ) . dirname( $plugin_file );
+				if ( '.' !== dirname( $plugin_file ) && is_dir( $legacy_dir ) && realpath( $legacy_dir ) !== realpath( dirname( __FILE__ ) ) ) {
+					self::remove_path( $legacy_dir );
+				}
+			}
+		}
 	}
 
 	public static function deactivate() {
