@@ -39,6 +39,7 @@ final class WP_Git_Deployer {
 		add_action( 'admin_post_wp_git_deployer_save_settings', array( __CLASS__, 'save_settings' ) );
 		add_action( 'admin_post_wp_git_deployer_run_now', array( __CLASS__, 'run_now' ) );
 		add_action( 'init', array( __CLASS__, 'ensure_schedule' ), 20 );
+		add_action( 'rest_api_init', array( __CLASS__, 'register_webhook_route' ) );
 		add_action( self::CRON_HOOK, array( __CLASS__, 'run_automatic_check' ) );
 	}
 
@@ -87,6 +88,7 @@ final class WP_Git_Deployer {
 			'auto_activate'        => 0,
 			'plugin_auto_activate' => 0,
 			'auto_clear_cache'     => 1,
+			'webhook_secret'       => '',
 			'extra_plugins'        => array(),
 			'interval_minutes'     => 5,
 			'interval_seconds'     => 300,
@@ -421,6 +423,26 @@ final class WP_Git_Deployer {
 							</div>
 						</section>
 
+						<section class="wpgd-card wpgd-webhook-card">
+							<div class="wpgd-section-heading">
+								<span class="wpgd-step-number">⚡</span>
+								<div>
+									<h2><?php esc_html_e( 'GitHub Webhook (Instant Deploy)', 'wp-git-deployer' ); ?></h2>
+									<p><?php esc_html_e( 'Optional: Add this webhook in your GitHub repo (Settings → Webhooks → Add webhook) to deploy immediately on every push.', 'wp-git-deployer' ); ?></p>
+								</div>
+							</div>
+							<div class="wpgd-field-grid">
+								<div class="wpgd-field">
+									<label class="wpgd-label"><?php esc_html_e( 'Payload URL', 'wp-git-deployer' ); ?></label>
+									<input type="text" class="wpgd-control wpgd-mono" readonly value="<?php echo esc_attr( rest_url( 'wp-git-deployer/v1/webhook' ) ); ?>" onclick="this.select();">
+								</div>
+								<div class="wpgd-field">
+									<label class="wpgd-label"><?php esc_html_e( 'Secret (application/json)', 'wp-git-deployer' ); ?></label>
+									<input type="text" class="wpgd-control wpgd-mono" readonly value="<?php echo esc_attr( self::webhook_secret() ); ?>" onclick="this.select();">
+								</div>
+							</div>
+						</section>
+
 						<div class="wpgd-actions">
 							<button type="submit" class="button button-primary button-hero wpgd-save"><?php esc_html_e( 'Save settings', 'wp-git-deployer' ); ?></button>
 							<a href="<?php echo esc_url( wp_nonce_url( admin_url( 'admin-post.php?action=wp_git_deployer_run_now' ), 'wp_git_deployer_run_now' ) ); ?>" class="button button-secondary button-hero wpgd-run-now"><?php esc_html_e( 'Check &amp; Deploy Now', 'wp-git-deployer' ); ?></a>
@@ -658,6 +680,47 @@ final class WP_Git_Deployer {
 			return __( 'Never', 'wp-git-deployer' );
 		}
 		return wp_date( get_option( 'date_format' ) . ' ' . get_option( 'time_format' ), $timestamp );
+	}
+
+	private static function webhook_secret() {
+		$settings = self::settings();
+		if ( ! empty( $settings['webhook_secret'] ) && is_string( $settings['webhook_secret'] ) ) {
+			return $settings['webhook_secret'];
+		}
+		$secret = wp_generate_password( 32, false, false );
+		$settings['webhook_secret'] = $secret;
+		update_option( self::SETTINGS_KEY, $settings, false );
+		return $secret;
+	}
+
+	public static function register_webhook_route() {
+		register_rest_route(
+			'wp-git-deployer/v1',
+			'/webhook',
+			array(
+				'methods'             => 'POST',
+				'callback'            => array( __CLASS__, 'handle_webhook' ),
+				'permission_callback' => '__return_true',
+			)
+		);
+	}
+
+	public static function handle_webhook( WP_REST_Request $request ) {
+		$secret    = self::webhook_secret();
+		$signature = $request->get_header( 'x-hub-signature-256' );
+		if ( ! is_string( $signature ) || 0 !== strpos( $signature, 'sha256=' ) ) {
+			return new WP_REST_Response( array( 'ok' => false, 'message' => 'Missing signature.' ), 403 );
+		}
+		$expected = 'sha256=' . hash_hmac( 'sha256', (string) $request->get_body(), $secret );
+		if ( ! hash_equals( $expected, $signature ) ) {
+			return new WP_REST_Response( array( 'ok' => false, 'message' => 'Invalid signature.' ), 403 );
+		}
+		$event = $request->get_header( 'x-github-event' );
+		if ( 'ping' === $event ) {
+			return new WP_REST_Response( array( 'ok' => true, 'message' => 'Webhook ping received.' ), 200 );
+		}
+		self::run_automatic_check();
+		return new WP_REST_Response( array( 'ok' => true, 'message' => 'Deployment check triggered.' ), 200 );
 	}
 
 	public static function run_now() {
